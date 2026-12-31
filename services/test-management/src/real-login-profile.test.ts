@@ -93,6 +93,70 @@ test("generic login works without a site-specific profile", async () => {
   }
 });
 
+test("an async enterprise login waits for the right tab, ready marker and enabled submit", async t => {
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  let typedOnWrongForm = false;
+  await page.route("http://auth.test/**", route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/wrong") typedOnWrongForm = true;
+    return route.fulfill({ contentType: "text/html; charset=utf-8", body: path === "/" ?
+      '<main>正在启动</main><script>setTimeout(()=>location.href="/login",160)</script>' :
+      `<button onclick="openEnterprise()">企业账号</button>
+      <div id="panel"><input oninput="fetch('/wrong')"><input type="password" oninput="fetch('/wrong')"></div>
+      <template id="fields">
+        <input id="tenant"><input id="user"><input id="pw" type="password">
+        <input type="checkbox" id="policy" checked>
+        <button id="submit" disabled onclick="submitLogin()">Continue</button>
+      </template>
+      <script>
+        function openEnterprise() {
+          setTimeout(() => {
+            panel.innerHTML = fields.innerHTML;
+            setTimeout(() => submit.disabled = false, 250);
+          }, 140);
+        }
+        function submitLogin() {
+          if (tenant.value !== 'ACME' || user.value !== 'user01' || pw.value !== 'secret' || !policy.checked) return;
+          panel.innerHTML = "Checking...";
+          setTimeout(() => panel.innerHTML = '<h1 id="workspace">Workspace</h1>', 250);
+        }
+      </script>` });
+  });
+  await withEnv({
+    TESTPILOT_ENV_REAL_ENTERPRISE_ID: "ACME",
+    TESTPILOT_ENV_REAL_USER_ID: "user01",
+    TESTPILOT_ENV_REAL_PASSWORD: "secret",
+    TESTPILOT_REAL_LOGIN_PROFILE_JSON: JSON.stringify({
+      enterpriseTabText: "企业账号", tenantField: "#tenant", userField: "#user", passwordField: "#pw",
+      submitText: "Continue", consentSelector: "#policy", readySelector: "#workspace",
+    }),
+  }, async () => {
+    await loginRealPage(page, "http://auth.test");
+    assert.equal(await page.getByRole("heading", { name: "Workspace" }).isVisible(), true);
+    assert.equal(typedOnWrongForm, false);
+  });
+});
+
+test("login never submits a different action when the specified button is missing", async t => {
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.route("http://auth.test/**", route => route.fulfill({
+    contentType: "text/html", body: '<input type="text"><input type="password">' +
+      '<button onclick="document.body.textContent=\'wrong action\'">Forgot password</button>',
+  }));
+  await withEnv({
+    TESTPILOT_ENV_REAL_ENTERPRISE_ID: "ACME", TESTPILOT_ENV_REAL_USER_ID: "user01",
+    TESTPILOT_ENV_REAL_PASSWORD: "secret",
+    TESTPILOT_REAL_LOGIN_PROFILE_JSON: JSON.stringify({ submitText: "Continue" }),
+  }, async () => {
+    await assert.rejects(loginRealPage(page, "http://auth.test"), /登录按钮不可用/);
+    assert.equal(await page.getByRole("button", { name: "Forgot password" }).isVisible(), true);
+  });
+});
+
 test("configured login profile fills tenant and user fields", async () => {
   const { server, baseUrl, seen } = await loginServer("configured");
   const browser = await chromium.launch({ headless: true });

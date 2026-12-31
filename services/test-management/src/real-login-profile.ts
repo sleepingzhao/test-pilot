@@ -10,6 +10,8 @@ export type RealLoginProfile = {
   passwordField?: string;
   submitText?: string;
   consentSelector?: string;
+  /** Optional authenticated-only control, e.g. when the login route does not change. */
+  readySelector?: string;
 };
 
 const STRING_KEYS: Array<keyof RealLoginProfile> = [
@@ -19,6 +21,7 @@ const STRING_KEYS: Array<keyof RealLoginProfile> = [
   "passwordField",
   "submitText",
   "consentSelector",
+  "readySelector",
 ];
 
 export function realLoginProfileFromEnv(): RealLoginProfile {

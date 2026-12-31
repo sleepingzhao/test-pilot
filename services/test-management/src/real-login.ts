@@ -86,41 +86,48 @@ export async function loginRealPage(
 
   const profile = realLoginProfileFromEnv();
   await page.goto(baseUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
-  await page.waitForTimeout(2_500);
-
-  const state = await waitForLoginOrApp(page, profile);
+  const state = await waitForLoginOrApp(page, profile, baseUrl);
   if (state === "timeout") {
     throw new Error("真实环境登录页未出现（可能需要配置 TESTPILOT_REAL_LOGIN_PROFILE_JSON）");
   }
   if (state === "login") {
-    const fields = await waitForLoginForm(page, profile);
+    const passwordField = await firstVisible(page, [profile.passwordField ?? 'input[type="password"]']);
+    if (!passwordField) throw new Error("真实环境登录页未找到密码输入框");
+    const checkOrigin = () => {
+      if (!sameOriginAs(page.url(), baseUrl)) throw new Error("真实环境登录表单不在配置的站点内");
+    };
+    checkOrigin();
     if (profile.tenantField) {
       const tenant = await firstVisible(page, [profile.tenantField]);
-      if (tenant) await tenant.fill(enterpriseId);
+      if (!tenant) throw new Error("真实环境登录页未找到企业输入框");
+      await tenant.fill(enterpriseId);
     }
     const user = profile.userField
       ? await firstVisible(page, [profile.userField])
       : await genericUserField(page);
     if (!user) throw new Error("真实环境登录页未找到账号输入框");
+    checkOrigin();
     await user.fill(userId);
-    await fields.password.fill(password);
-    await page.waitForTimeout(800);
+    checkOrigin();
+    await passwordField.fill(password);
     if (profile.consentSelector) {
-      await firstVisible(page, [profile.consentSelector]).then((locator) => locator?.click().catch(() => undefined));
+      const consent = page.locator(profile.consentSelector).filter({ visible: true });
+      await consent.waitFor({ timeout: 4_000 });
+      if (!await consent.isChecked().catch(() => false)) await consent.click({ timeout: 2_000 });
     } else {
       await checkConsent(page);
     }
 
+    checkOrigin();
     if (!(await clickLogin(page, profile))) {
       throw new Error("真实环境登录按钮不可用");
     }
     try {
-      await waitForLoginSuccess(page);
+      if (await waitForLoginOrApp(page, profile, baseUrl, true) !== "app") throw new Error();
     } catch {
       const body = await page.locator("body").innerText().catch(() => "");
       throw new Error(`真实环境登录未完成：${formatLoginPageExcerpt(body)}`);
     }
-    await page.waitForTimeout(1_500);
   }
 }
 
@@ -136,22 +143,48 @@ async function firstVisible(page: Page, selectors: string[]) {
   return undefined;
 }
 
-/** OAuth redirects can take seconds; wait for either the login form or the app itself. */
-async function waitForLoginOrApp(page: Page, profile: RealLoginProfile): Promise<"login" | "app" | "timeout"> {
-  for (let attempt = 0; attempt < 12; attempt += 1) {
-    const path = (() => {
-      try {
-        return new URL(page.url()).pathname;
-      } catch {
-        return "";
+const AUTH_ROUTE = /(?:^|\/)(?:login|sign[-_]?in|oauth2?|auth)(?:\/|$|[?#])/i;
+
+/** Keep polling through redirects, hydration and transient empty shells. Never type into a foreign form. */
+async function waitForLoginOrApp(page: Page, profile: RealLoginProfile, baseUrl: string, submitted = false):
+  Promise<"login" | "app" | "timeout"> {
+  const deadline = Date.now() + (submitted ? 30_000 : 15_000);
+  let candidate = "";
+  let stableSince = 0;
+  let switched = "";
+  while (Date.now() < deadline) {
+    const current = page.url();
+    if (sameOriginAs(current, baseUrl)) {
+      const url = new URL(current);
+      const authRoute = AUTH_ROUTE.test(url.pathname) || AUTH_ROUTE.test(url.hash);
+      const password = await firstVisible(page, [profile.passwordField ?? 'input[type="password"]']);
+      const tenantReady = !profile.tenantField || !!await firstVisible(page, [profile.tenantField]);
+      if (!submitted && profile.enterpriseTabText && switched !== current && (authRoute || !tenantReady || !password)) {
+        const tab = page.getByText(profile.enterpriseTabText, { exact: true }).filter({ visible: true });
+        if (await tab.count() === 1 && await tab.click({ timeout: 1_500 }).then(() => true, () => false)) {
+          switched = current;
+          continue;
+        }
       }
-    })();
-    if (profile.enterpriseTabText && /login/i.test(path)) {
-      await switchToLoginTab(page, profile.enterpriseTabText);
-    }
-    if (await firstVisible(page, [profile.passwordField ?? 'input[type="password"]'])) return "login";
-    if (path && !/\/login|\/oauth|\/auth\//i.test(path)) return "app";
-    await page.waitForTimeout(1_000);
+      if (!submitted && password && tenantReady && page.url() === current) {
+        const user = profile.userField ? await firstVisible(page, [profile.userField]) : await genericUserField(page);
+        if (user) return "login";
+      }
+      const app = !password && (profile.readySelector
+        ? !!await firstVisible(page, [profile.readySelector])
+        : !authRoute && await page.evaluate(`Boolean(document.body?.innerText?.trim() ||
+            document.querySelector('main, [role="main"], nav, [role="navigation"]'))`).catch(() => false));
+      if (app && page.url() === current) {
+        if (candidate !== current) {
+          candidate = current;
+          stableSince = Date.now();
+        }
+        // Explicit app markers are authoritative. A generic landing page needs
+        // a longer observation period before a delayed login redirect can be ruled out.
+        if (profile.readySelector || Date.now() - stableSince >= (submitted ? 220 : 2_500)) return "app";
+      } else candidate = "";
+    } else candidate = "";
+    await page.waitForTimeout(100);
   }
   return "timeout";
 }
@@ -163,36 +196,6 @@ async function genericUserField(page: Page) {
     'input[type="email"]',
     'input:not([type="password"])',
   ]);
-}
-
-/** Click an optional login-mode tab, then wait for the password field. */
-async function waitForLoginForm(page: Page, profile: RealLoginProfile) {
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    const visible = await firstVisible(page, [profile.passwordField ?? 'input[type="password"]']);
-    if (visible) return { password: visible };
-    if (profile.enterpriseTabText) await switchToLoginTab(page, profile.enterpriseTabText);
-    await page.waitForTimeout(900);
-  }
-  const password = await firstVisible(page, [profile.passwordField ?? 'input[type="password"]']);
-  if (!password) throw new Error("真实环境登录页未找到密码输入框");
-  return { password };
-}
-
-async function waitForLoginSuccess(page: Page): Promise<void> {
-  await page
-    .waitForFunction(
-      `(() => {
-        const pw = document.querySelector('input[type="password"]');
-        if (!pw) return true;
-        const rect = pw.getBoundingClientRect();
-        return rect.width === 0 || rect.height === 0;
-      })()`,
-      undefined,
-      { timeout: 30_000 },
-    )
-    .catch(() => {
-      throw new Error("still on login form");
-    });
 }
 
 /**
@@ -208,25 +211,6 @@ export async function openRealPage(baseUrl: string): Promise<RealPageHandle> {
     await browser.close().catch(() => undefined);
     throw err;
   }
-}
-
-async function switchToLoginTab(page: Page, text: string): Promise<void> {
-  await page.evaluate((tabText) => {
-    const doc = (globalThis as any).document;
-    const candidates = [...doc.querySelectorAll("button,[role=tab],a,li,div,span")].filter(
-      (item: any) => {
-        const content = (item.textContent || "").trim();
-        if (!content.includes(tabText)) return false;
-        const rect = item.getBoundingClientRect();
-        return rect.width > 0 && rect.height > 0;
-      },
-    );
-    const target = candidates[candidates.length - 1];
-    if (!target) return;
-    const clickable = target.closest("button,[role=tab],a,[role=button]") || target;
-    clickable.click();
-  }, text);
-  await page.waitForTimeout(800);
 }
 
 async function checkConsent(page: Page): Promise<void> {
@@ -246,19 +230,10 @@ function escapeRegExp(value: string): string {
 async function clickLogin(page: Page, profile: RealLoginProfile): Promise<boolean> {
   const name = profile.submitText ? new RegExp(`^${escapeRegExp(profile.submitText)}$`) : /登录|login|sign\s?in/i;
   const button = page.getByRole("button", { name }).filter({ visible: true }).first();
-  if (await button.isVisible().catch(() => false)) {
-    await button.click({ timeout: 2_000 }).catch(() => undefined);
+  try {
+    await button.click({ timeout: 4_000 });
     return true;
+  } catch {
+    return false;
   }
-  return page.evaluate(() => {
-    const doc = (globalThis as any).document;
-    const controls = [...doc.querySelectorAll("button,input[type=submit]")].filter(
-      (item: any) => item.getBoundingClientRect().width > 0 && item.getBoundingClientRect().height > 0 && !item.disabled,
-    );
-    const fallback = controls.find((item: any) => /登录|login|sign\s?in/i.test(item.textContent || item.value || ""));
-    const target = fallback ?? controls[0];
-    if (!target) return false;
-    target.click();
-    return true;
-  });
 }

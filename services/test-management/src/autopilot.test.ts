@@ -26,6 +26,7 @@ const envKeys = [
   "TESTPILOT_ENV_REAL_ALT_ENTERPRISE_ID", "TESTPILOT_ENV_REAL_ALT_USER_ID", "TESTPILOT_ENV_REAL_ALT_PASSWORD",
   "TESTPILOT_REAL_LOGIN_PROFILE_JSON", "TESTPILOT_ENV_ADMIN_PHONE", "TESTPILOT_ENV_ADMIN_PASSWORD",
   "TESTPILOT_APPROVAL_ACTORS", "TESTPILOT_APPROVAL_TOKEN",
+  "TESTPILOT_AUTOPILOT_NETWORK", "TESTPILOT_READONLY",
 ];
 
 async function fixture(t: test.TestContext, listener: RequestListener, auto = true) {
@@ -632,6 +633,49 @@ for (const target of ["pilot", "real"] as const) {
     }
   });
 }
+
+test("normal application queries need a server opt-in, keep navigation guards, and never borrow guarded approval", async t => {
+  let queries = 0, unsafe = 0, changed = false;
+  const f = await fixture(t, (req, res) => {
+    res.setHeader("content-type", "text/html; charset=utf-8");
+    if (req.url === "/query" && req.method === "POST") {
+      queries++;
+      return res.end("OK");
+    }
+    if (req.url === "/delete") unsafe++;
+    res.end(`<main id="ready">Dashboard</main>
+      <nav><button role="tab" onclick="location.href='/delete'">删除</button>
+        <button role="tab" onclick="${changed ? "location.href='/delete'" : "document.querySelector('h1').textContent='Order report'"}">Orders</button></nav>
+      <script>fetch('/query',{method:'POST'}).then(r=>r.ok && document.body.insertAdjacentHTML("beforeend","<h1>Summary</h1>"))</script>`);
+  });
+  process.env.TESTPILOT_REAL_BASE_URL = f.baseUrl;
+  process.env.TESTPILOT_ENV_REAL_ENTERPRISE_ID = "fake-tenant";
+  process.env.TESTPILOT_ENV_REAL_USER_ID = "fake-user";
+  process.env.TESTPILOT_ENV_REAL_PASSWORD = "fake-pass";
+  process.env.TESTPILOT_REAL_LOGIN_PROFILE_JSON = JSON.stringify({ readySelector: "#ready" });
+  const preview = async () => (await f.post("/api/autopilot/preview", { target: "real", network: "application" })).json();
+  assert.equal((await preview()).network, "guarded");
+  process.env.TESTPILOT_AUTOPILOT_NETWORK = "application";
+  assert.equal((await preview()).network, "application");
+  const first = await f.run({ target: "real" });
+  assert.equal(first.outcome, "passed", JSON.stringify(first));
+  assert.equal(first.regression.passed, 2);
+  const learned = await f.store.listTests();
+  assert.ok(learned.every(test => test.ir.policy?.guardNavigation && !test.ir.policy.readOnlyNetwork));
+  assert.ok(queries > 0);
+  changed = true;
+  const second = await f.run({ target: "real", mode: "replay" });
+  assert.equal(second.outcome, "failed", JSON.stringify(second));
+  assert.equal(second.regression.passed, 1);
+  assert.equal(unsafe, 0);
+  process.env.TESTPILOT_READONLY = "1";
+  const guarded = await preview();
+  assert.equal(guarded.network, "guarded");
+  assert.equal(guarded.approved, 0);
+  assert.equal(guarded.knownPages, 0);
+  assert.ok(learned.every(test => !matchesLearnedScope(test, f.store.project())));
+  assert.equal((await f.run({ target: "real", mode: "replay" })).outcome, "empty");
+});
 
 test("a tenant change invalidates learned tests on both autonomous and manual entry points", async t => {
   const f = await fixture(t, (_req, res) => res.end("unused"));

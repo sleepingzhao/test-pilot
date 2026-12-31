@@ -345,6 +345,13 @@ export function createEvidenceCollector(options: EvidenceOptions) {
       network.push(entry);
     },
 
+    /** An authenticated landing page is about to be replaced by the first test navigation.
+     * Keep all entries, but don't wait for requests that the old document abandons. */
+    finishLoginObservation(): void {
+      inFlight.clear();
+      networkPending.length = 0;
+    },
+
     async waitForNetworkCapture(): Promise<void> {
       await settleNetwork();
     },

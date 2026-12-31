@@ -572,9 +572,22 @@ function readOnlyBlockedMessage(step: TestStep): string | undefined {
 type ReadOnlyGuardStats = { blockedRequests: number; closedSockets?: number };
 
 function navigationRoot(ir: TestIR, baseUrl: string): URL | undefined {
-  if (!ir.policy?.readOnlyNetwork) return;
+  if (!ir.policy?.readOnlyNetwork && !ir.policy?.guardNavigation) return;
   // Autonomous custom IR retains the application's prefix in its explicit base URL.
   return new URL(ir.baseUrl ? baseUrl : new URL(baseUrl).origin);
+}
+
+/** For a configured test tenant, allow application traffic (including POST
+ * queries and live updates). The browser must still stay in the selected app. */
+export async function installNavigationGuard(context: BrowserContext, root: URL, onBlocked: () => void): Promise<void> {
+  await context.route("**/*", route => {
+    const request = route.request();
+    if (request.isNavigationRequest() && !withinNavigationRoot(new URL(request.url()), root)) {
+      onBlocked();
+      return route.abort("blockedbyclient");
+    }
+    return route.continue();
+  });
 }
 
 function applyReadOnlyWebSocketGuardInPage(): void {
@@ -820,6 +833,7 @@ async function executeAttempt(ir: TestIR, options: RunOptions, resources: Attemp
   let status: RunStatus = "passed";
   let runNotes: string | undefined;
   let loginHookFailed = false;
+  let navigationBlocked = false;
   const readOnlyStats: ReadOnlyGuardStats | undefined = options.readOnlyNetwork
     ? { blockedRequests: 0 }
     : undefined;
@@ -840,7 +854,7 @@ async function executeAttempt(ir: TestIR, options: RunOptions, resources: Attemp
     for (const def of actorDefs) {
       options.signal?.throwIfAborted();
       const baseUrl = resolveActorBaseUrl(def, ir, options.env);
-      const context = await browser.newContext(options.readOnlyNetwork ? { serviceWorkers: "block" } : {});
+      const context = await browser.newContext(options.readOnlyNetwork || ir.policy?.guardNavigation ? { serviceWorkers: "block" } : {});
       resources.contexts.push(context);
       options.signal?.throwIfAborted();
       const page = await context.newPage();
@@ -928,9 +942,17 @@ async function executeAttempt(ir: TestIR, options: RunOptions, resources: Attemp
     for (const session of sessions.values()) {
       await installReadOnlyNetworkGuard(session.context, session.page, readOnlyStats, navigationRoot(ir, session.baseUrl));
     }
+  } else if (status === "passed" && ir.policy?.guardNavigation) {
+    for (const session of sessions.values()) {
+      await installNavigationGuard(session.context, navigationRoot(ir, session.baseUrl)!, () => { navigationBlocked = true; });
+    }
   }
 
     if (status === "passed") {
+      if (options.login && ir.steps[0]?.action === "navigate" && !ir.steps[0]?.actor &&
+          ir.assertions.every(assertion => assertion.type === "ui")) {
+        primarySession.evidence.finishLoginObservation();
+      }
       for (const step of ir.steps) {
         options.signal?.throwIfAborted();
         const result = await runMainStep(
@@ -1041,10 +1063,10 @@ async function executeAttempt(ir: TestIR, options: RunOptions, resources: Attemp
 
   const primarySession = sessions.get("primary");
   options.signal?.throwIfAborted();
-  if (ir.policy?.readOnlyNetwork && status === "passed") {
+  if ((ir.policy?.readOnlyNetwork || ir.policy?.guardNavigation) && status === "passed") {
     for (const session of sessions.values()) {
-      if (session.page.url() !== "about:blank" &&
-          !withinNavigationRoot(new URL(session.page.url()), navigationRoot(ir, session.baseUrl)!)) {
+      if (navigationBlocked || (session.page.url() !== "about:blank" &&
+          !withinNavigationRoot(new URL(session.page.url()), navigationRoot(ir, session.baseUrl)!))) {
         status = "failed";
         runNotes = "页面跳转超出测试范围";
       }
@@ -1054,6 +1076,10 @@ async function executeAttempt(ir: TestIR, options: RunOptions, resources: Attemp
   if (options.observePage && primarySession && !loginHookFailed && steps.some(s => s.status === "passed")) {
     // Observation must never change an assertion result or prevent cleanup.
     try { await options.observePage(primarySession.page, status); } catch { /* best effort */ }
+  }
+  if (status === "passed" && (navigationBlocked || (ir.policy?.readOnlyNetwork && readOnlyStats?.blockedRequests))) {
+    status = "failed";
+    if (navigationBlocked) runNotes = "页面跳转超出测试范围";
   }
   let cleanup: CleanupResult | undefined;
   const primaryStatusBeforeCleanup = status;

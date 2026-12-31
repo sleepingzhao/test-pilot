@@ -4,6 +4,7 @@ import { computeIRHash, validateTestIR, type TestIR } from "@testpilot/test-ir";
 import { redactStringBody } from "@testpilot/evidence";
 import { isAllowedTargetUrl, isSafeTestId } from "./security.js";
 import { realLoginConfig, redactRealCredentialHints } from "./real-login.js";
+import { readOnlyGuardEnabled } from "./read-only-run.js";
 import { buildRunEnvironment, missingEnvRefs, pilotBaseUrl, pilotSecretsConfigured, realBaseUrl, resolveIrBaseUrl, uniqueTargetBaseUrls } from "./run-env.js";
 import { resolveRequirementTargetUrl } from "./requirement-target.js";
 import type { Project, StoredTest } from "./store.js";
@@ -14,6 +15,7 @@ export type Scope = {
   mode: AutopilotMode;
   url: URL;
   llm: boolean;
+  network: "guarded" | "application";
   project: Project;
 };
 
@@ -46,12 +48,17 @@ export function resolveScope(input: AutopilotRequest, project: Project): Scope {
   const real = target === "real" ? realLoginConfig() : null;
   if (target === "real" && !real) throw new Error("真实环境登录配置不完整，请检查 .env");
   if (target === "pilot" && !pilotSecretsConfigured()) throw new Error("试点登录配置不完整，请检查 .env");
+  // A browser request cannot enable application traffic. It is a per-deployment
+  // choice for the configured real test tenant; the explicit read-only guard wins.
+  const network = target === "real" && !readOnlyGuardEnabled() &&
+    process.env.TESTPILOT_AUTOPILOT_NETWORK === "application" ? "application" : "guarded";
   const key = digest([
     project.id, target, url.href, real?.enterpriseId, real?.userId,
     target === "pilot" ? process.env.TESTPILOT_ENV_ADMIN_PHONE : undefined,
     target === "real" ? process.env.TESTPILOT_REAL_LOGIN_PROFILE_JSON : undefined,
+    ...(network === "application" ? [network] : []),
   ]);
-  return { key, url, project, target, mode: input.mode ?? "auto", llm: input.llm !== false };
+  return { key, url, project, target, network, mode: input.mode ?? "auto", llm: input.llm !== false };
 }
 
 export function safePath(path: string): boolean {

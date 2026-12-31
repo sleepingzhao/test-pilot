@@ -6,7 +6,7 @@
 
 1. 启动 `pnpm start`，浏览器打开 <http://127.0.0.1:8787/>。Windows 可用 `.\scripts\local.ps1 start`。首次安装和 Chromium 配置见[本地门禁](LOCAL-GATE.md)。
 2. 打开 **自主测试**，先选 **练习环境**。右侧会显示目标、已批准用例和待审草稿数量。查看范围不会打开被测系统。
-3. 选择 **自主测试** 并开始运行。已批准的用例按原策略回放。系统从适合观察的页面读取导航和内容结构，为未覆盖的部分生成独立的只读草稿并试跑。
+3. 选择 **自主测试** 并开始运行。已批准的用例按原策略回放。系统从适合观察的页面读取导航和内容结构，为未覆盖的部分生成独立草稿并试跑。开始前核对右侧的网络模式。
 4. 打开 **试跑证据**，核对观察到的结果是否符合业务要求。默认需要在 **审阅** 中批准。只读草稿只有在服务端显式启用 `TESTPILOT_AUTO_APPROVE=1`、试跑通过且通过原有强断言、配对和审批检查时才会自动批准。审批会写入 `data/audit.jsonl`。
 5. 再次运行。已知页面随回归观察，未变化的草稿不会重复试跑。要核对未被回放覆盖的页面或重新试跑未编辑的生成草稿，选择 **重新扫描**。此操作更新页面结构记录，保留人工编辑和已批准断言。
 
@@ -25,7 +25,18 @@
 
 **先核实已批准用例的副作用。** 完整回归会执行已批准的业务操作，包括允许写入的创建、发消息和清理步骤。在真实环境，`TESTPILOT_READONLY=1` 可以启用原有网络限制，显式允许写入的用例仍按其策略执行。
 
-自主探索和新生成的用例采用额外限制。登录完成后会拦截非只读 HTTP 方法、上传和浏览器 WebSocket 发送，生成的 IR 带有 `policy.readOnlyNetwork: true`。若页面使用 POST 查询，自动试跑可能无法验证该页。不要为了通过而去掉业务断言。浏览器端的规则无法证明 GET 无副作用，也不能代替服务端的权限控制。
+### 登录与网络
+
+对于企业登录，`TESTPILOT_REAL_LOGIN_PROFILE_JSON` 可配置登录方式文字、各输入框、提交按钮和协议控件。若登录前后 URL 相同，可用 `readySelector` 指定仅登录后可见的控件。启动时等待表单或已登录页面，提交后等待应用就绪，避免每条用例累加固定延迟。凭据只填写在已配置的来源。
+
+| 新页面补测 | 网络行为 | 适用范围 |
+|---|---|---|
+| 默认受限 | 登录后拦截非只读 HTTP 方法和上传。新建的 WebSocket 在握手前关闭，尝试发送仍会使检查失败。运行详情显示隔离数量。用例带有 `policy.readOnlyNetwork: true` | 所有目标。用于界面检查，不证明实时消息已送达 |
+| 正常应用请求 | 在管理服务环境中设置 `TESTPILOT_AUTOPILOT_NETWORK=application`，重启服务。允许页面的 POST 查询、实时连接及其他应用请求。用例带有 `policy.guardNavigation: true` | 仅限 `real` 测试环境。页面脚本可能产生副作用，请使用授权的测试账号 |
+
+两种模式均约束导航范围、过滤明显的写操作并在点击前复核元素。浏览器不能靠 HTTP 方法判断业务副作用。服务端显式设置 `TESTPILOT_READONLY=1` 时，新增的探索和补测仍走受限模式。客户端不能解除限制。切换模式后，自动学习的用例和审批按模式隔离。已批准的人工业务流程仍按原策略运行。
+
+遇到收起的导航栏，系统识别具有明确名称和展开状态的按钮，并把展开步骤保存在用例中。切换单页应用时等待新内容稳定，忽略隐藏的引导 iframe，检查模块特有标题、视图选项、搜索框或列表记录。切换附带的参数不写入导航步骤。再次运行只在发现结构可能变化时复核当前页面，不重新点击导航。
 
 ## 命令行
 
@@ -69,7 +80,7 @@ node scripts/autopilot.mjs --target real --mode refresh --preview
 }
 ```
 
-自定义目标另传 `customUrl`。预览返回 `approved`、`blocked`、`drafts`、`knownPages`、`autoApprove`、`llmAvailable` 和可选的 `lastJob`。启动成功返回 HTTP 202 和 `jobId`，同一站点已有任务时返回 409。使用 `GET /api/autopilot/jobs/<jobId>` 查询，直到 `status` 为 `completed` 或 `failed`。
+自定义目标另传 `customUrl`。预览返回 `approved`、`blocked`、`drafts`、`knownPages`、`autoApprove`、`llmAvailable`、`network`（`guarded` 或 `application`）和可选的 `lastJob`。启动成功返回 HTTP 202 和 `jobId`，同一站点已有任务时返回 409。使用 `GET /api/autopilot/jobs/<jobId>` 查询，直到 `status` 为 `completed` 或 `failed`。
 
 - `regression` 统计本轮正式执行，`batchId` 关联批次和基线。
 - `pages.observed` 统计从回放直接观察的视图，`pages.opened` 统计额外探索次数。后者为零仍然执行真实测试。

@@ -169,7 +169,7 @@ export function registerAutopilot(app: FastifyInstance, deps: Dependencies) {
     const selection = selectTests(scope, await deps.store.listTests(), deps.configHash());
     const running = active.get(scope.url.origin);
     return {
-      target: scope.target, url: scope.url.href,
+      target: scope.target, url: scope.url.href, network: scope.network,
       approved: selection.approved.length, blocked: selection.blocked.length,
       drafts: selection.drafts.length, knownPages: knownPages(memory),
       autoApprove: deps.autoApprove(), llmAvailable: !!llmPlannerConfigFromEnv(),

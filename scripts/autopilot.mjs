@@ -81,7 +81,7 @@ async function main() {
       const info = await api("preview", body);
       console.log(json ? JSON.stringify(info) :
         `${info.url}\n已批准 ${info.approved}，阻塞 ${info.blocked}，已知页面 ${info.knownPages}，套件草稿 ${info.drafts}\n` +
-        `自动批准${info.autoApprove ? "已开启" : "已关闭"}，模型${body.llm && info.llmAvailable ? "可用" : "未启用"}`);
+        `补测${info.network === "application" ? "允许正常应用请求" : "只读"}，自动批准${info.autoApprove ? "已开启" : "已关闭"}，模型${body.llm && info.llmAvailable ? "可用" : "未启用"}`);
       return 0;
     }
     const result = await api("jobs", body);

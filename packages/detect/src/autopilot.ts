@@ -63,6 +63,7 @@ export type AutopilotJob = {
 
 export type AutopilotPreview = {
   target: AutopilotTarget;
+  network: "guarded" | "application";
   url: string;
   approved: number;
   blocked: number;

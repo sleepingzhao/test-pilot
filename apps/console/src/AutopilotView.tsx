@@ -255,9 +255,11 @@ export function AutopilotView(props: Props) {
           <div><dt>待审套件草稿</dt><dd>{preview?.drafts ?? "—"} 条</dd></div>
         </dl>
         {!!preview?.blocked && <p className="ap-warn">{preview.blocked} 条用例需要重新审批或补充配置。</p>}
+        {mode !== "replay" && preview && <p className="ap-note">{preview.network === "application" ?
+          "补测允许正常应用请求，包括 POST 查询和实时连接。请使用测试账号。" : "补测使用只读网络策略。"}</p>}
         {mode !== "replay" && <p className="ap-note">{preview?.autoApprove ?
           "已开启自动批准。新用例通过试跑和审批校验后加入回归。" :
-          "新增检查按只读策略试跑，通过后等待审批。"}</p>}
+          "新增检查试跑通过后等待审批。"}</p>}
         <p className="ap-note">已批准用例按原策略执行，可能写入业务数据。</p>
         <button className="btn btn-primary" disabled={!preview || busy || !!error || (mode === "replay" && !preview.approved)}
           onClick={() => void start()}>{busy ? "运行中…" : mode === "replay" ? "运行已批准回归" : mode === "refresh" ? "回归并重新扫描" : "开始自主测试"}</button>

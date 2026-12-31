@@ -740,6 +740,8 @@ test("the explicit read-only policy cannot also request mutation", () => {
   assert.equal(valid({ readOnlyNetwork: true, allowMutation: false }), true);
   assert.equal(valid({ readOnlyNetwork: true, allowMutation: true }), false);
   assert.equal(valid({ readOnlyNetwork: "true" }), false);
+  assert.equal(valid({ guardNavigation: true }), true);
+  assert.equal(valid({ guardNavigation: "false" }), false);
 });
 
 test("listRecords requires a supported container and a strong UI count", () => {

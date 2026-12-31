@@ -1,6 +1,7 @@
 export {
   runTestIR,
   installReadOnlyNetworkGuard,
+  installNavigationGuard,
   type CleanupResult,
   type RunOptions,
   type RunResult,

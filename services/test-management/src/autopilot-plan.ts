@@ -34,6 +34,7 @@ export function planGaps(
   loginSteps: TestStep[] | undefined,
 ): ReadOnlyCandidate[] {
   const out: ReadOnlyCandidate[] = [];
+  const network = scope.network === "application" ? { guardNavigation: true as const } : { readOnlyNetwork: true as const };
   for (const observation of pages) {
     const { surface, destination, previous } = observation;
     const profile: DetectionReport = {
@@ -64,6 +65,11 @@ export function planGaps(
           (visible.target?.name && (a.target?.name === visible.target.name || a.contains === visible.target.name))
         )))) continue;
       candidate.ir.steps = [...steps, ...candidate.ir.steps.slice(1)];
+      if (scope.network === "application") {
+        const { readOnlyNetwork: _guard, ...policy } = candidate.ir.policy ?? {};
+        candidate.ir.policy = { ...policy, ...network };
+        candidate.notes.push("在允许正常应用请求的测试环境中验证，保留导航与点击限制。");
+      }
       candidate.title += label;
       candidate.ir.assertions.forEach(a => { if (a.target) checks.add(controlKey(a.target)); });
       out.push(candidate);
@@ -108,7 +114,7 @@ export function planGaps(
         assertions: group.map((target, i) => ({
           id: "control-" + i, type: "ui", target, oracle: "human-approved",
         })),
-        policy: { readOnlyNetwork: true, screenshots: "never", cleanup: "none" },
+        policy: { ...network, screenshots: "never", cleanup: "none" },
       };
       out.push({ testId, route: surface.route, title: "自主测试·" + surface.route + label + (menu ? " 导航入口" : " 新控件"),
         kind: "load", notes: [menu ? "展开导航并核对多个可用入口，各模块内容由独立用例验证。" :

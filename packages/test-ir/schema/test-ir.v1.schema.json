@@ -356,6 +356,9 @@
         },
         "readOnlyNetwork": {
           "const": true
+        },
+        "guardNavigation": {
+          "const": true
         }
       }
     }

@@ -3,7 +3,7 @@ import type { Browser, Page } from "playwright";
 import { observeRecordList, snapshotPageContext } from "@testpilot/context-web";
 import { readNavigation, type AutopilotJob, type SurfaceSnapshot } from "@testpilot/detect";
 import { redactStringBody } from "@testpilot/evidence";
-import { assertReadOnlyClick, installReadOnlyNetworkGuard, isUnsafeNavigation, type RunOptions } from "@testpilot/runner-web";
+import { assertReadOnlyClick, installNavigationGuard, installReadOnlyNetworkGuard, isUnsafeNavigation, type RunOptions } from "@testpilot/runner-web";
 import type { Locator } from "@testpilot/test-ir";
 import { loginPilotPage } from "./pilot-intake-snapshot.js";
 import { loginRealPage, redactRealCredentialHints } from "./real-login.js";
@@ -178,8 +178,9 @@ async function openExplorer(scope: Scope, browser: Browser, stats: { blockedRequ
     const page = await context.newPage();
     if (scope.target === "real") await loginRealPage(page, scope.url.href);
     if (scope.target === "pilot") await loginPilotPage(page, scope.url.href);
-    await installReadOnlyNetworkGuard(context, page, stats,
-      scope.target === "custom" ? scope.url : new URL(scope.url.origin));
+    const root = scope.target === "custom" ? scope.url : new URL(scope.url.origin);
+    if (scope.network === "application") await installNavigationGuard(context, root, () => { stats.blockedRequests++; });
+    else await installReadOnlyNetworkGuard(context, page, stats, root);
     return page;
   } catch (err) {
     await context.close().catch(() => undefined);
@@ -244,8 +245,13 @@ async function visit(page: Page, scope: Scope, dest: Destination, expanded: Map<
     const deadline = Date.now() + 4_500;
     let last: string | undefined;
     for (;;) {
+      const address = page.url();
       const view = await sample(page, scope, dest);
-      if (!view) return;
+      if (!view) {
+        if (address === page.url() || Date.now() >= deadline) return;
+        await delay(120);
+        continue;
+      }
       view.surface.elements = view.surface.elements
         .filter(e => !old.has(JSON.stringify([e.testId, e.role, e.name])))
         .map(e => e.testId && oldIds.has(e.testId) ? { ...e, testId: undefined } : e);
@@ -306,7 +312,17 @@ export function createDiscovery(scope: Scope, memory: Memory, job: AutopilotJob,
         // Passive observation cannot click. Leave a collapsed home screen to the
         // guarded explorer or a learned case which actually expands its menu.
         if (!dest.expand && dest.path === scope.url.pathname && await collapsedNavigation(page)) return;
-        const observed = await sample(page, scope, dest);
+        let observed = await sample(page, scope, dest);
+        const previous = memory.pages[key];
+        // A fast assertion can pass while secondary controls are still mounting.
+        // Only re-sample on a suspected change; do not navigate or re-click.
+        if (dest.tab && previous && observed?.shape.fingerprint !== previous.fingerprint) {
+          for (const ms of [200, 400, 650]) {
+            await delay(ms);
+            observed = await sample(page, scope, dest);
+            if (observed?.shape.fingerprint === previous.fingerprint) break;
+          }
+        }
         if (observed) {
           remember(observed);
           job.pages.observed++;
@@ -387,10 +403,10 @@ export function createDiscovery(scope: Scope, memory: Memory, job: AutopilotJob,
     for (const page of Object.values(memory.pages)) {
       if (page.unverified) job.issues.push({
         type: "discovery", route: page.route ?? page.path, reason: page.blocked ?
-          "只读策略拦截了页面请求，无法确认内容是否加载成功" : "缺少可定位的内容，暂不能证明页面加载成功",
+          "网络策略拦截了页面请求，无法确认内容是否加载成功" : "缺少可定位的内容，暂不能证明页面加载成功",
       });
       if (page.missing?.length) job.issues.push({
-        type: "discovery", route: page.path,
+        type: "discovery", route: page.route ?? page.path,
         reason: page.missing.length + " 个已知控件不再可见。请核对变更，确认后可重新扫描更新页面记录",
       });
       if (page.missingNavigation?.length) {
@@ -399,7 +415,7 @@ export function createDiscovery(scope: Scope, memory: Memory, job: AutopilotJob,
           return target && !target.tabKey ? [target.path] : [];
         }).slice(0, 3);
         job.issues.push({
-          type: "discovery", route: page.path,
+          type: "discovery", route: page.route ?? page.path,
           reason: page.missingNavigation.length + " 个导航入口不再可见" +
             (paths.length ? "（" + paths.join("、") + "）" : "") + "。请核对菜单变更，确认后可重新扫描",
         });

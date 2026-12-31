@@ -113,6 +113,8 @@ export interface TestPolicy {
   allowMutation?: boolean;
   /** Always guard test steps, even when this IR is run from the standalone CLI. */
   readOnlyNetwork?: true;
+  /** Constrain learned navigation and click targets without suppressing application traffic. */
+  guardNavigation?: true;
 }
 
 export interface TestIR {

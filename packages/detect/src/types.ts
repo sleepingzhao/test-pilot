@@ -84,7 +84,7 @@ export type SurfaceSnapshot = {
   recordList?: ListRecordScope;
   /** Search input was identified before names were removed. */
   hasSearchInput?: boolean;
-  elements: Array<{ role?: string; name?: string; testId?: string; inputType?: string; placeholder?: string; ariaLabel?: string; inNav?: boolean }>;
+  elements: Array<{ role?: string; name?: string; testId?: string; inputType?: string; placeholder?: string; ariaLabel?: string; disclosure?: boolean; inNav?: boolean }>;
   texts?: string[];
 };
 
@@ -161,6 +161,7 @@ export type DetectionReport = {
       inputType?: string;
       placeholder?: string;
       ariaLabel?: string;
+      disclosure?: boolean;
       inNav?: boolean;
     }>;
     texts?: string[];

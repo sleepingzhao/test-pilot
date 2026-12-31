@@ -8,6 +8,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import Fastify from "fastify";
 import sensible from "@fastify/sensible";
 import { chromium } from "playwright";
+import { snapshotPageContext } from "@testpilot/context-web";
+import { runUiAssertion } from "@testpilot/assertions";
+import { planReadOnlyCases } from "./read-only-suite.js";
 import type { AutopilotJob, AutopilotRequest } from "@testpilot/detect";
 import { computeIRHash, type TestIR } from "@testpilot/test-ir";
 import { registerRoutes } from "./routes.js";
@@ -113,6 +116,44 @@ test("preview lists only approved, runnable cases that explicitly allow writes",
   assert.equal(preview.approved, 2);
   assert.equal(preview.blocked, 1);
   assert.deepEqual(preview.mutationTestIds, ["write"]);
+});
+
+test("learn stable headings and exact accessible buttons, never accept lookalike text on replay", async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const snapshot = async (html: string) => {
+    await page.setContent(html);
+    const { elements } = await snapshotPageContext(page, undefined, { skipRecordControls: true });
+    return { route: "/reports", elements };
+  };
+  const generate = (surface: Awaited<ReturnType<typeof snapshot>>) => planReadOnlyCases({
+    detectionId: "report", targetMode: "custom", tests: [], autonomous: { scopeKey: "local" },
+    profile: { version: 1, target: { url: "https://example.test/", mode: "passive" },
+      surfaces: [surface], questions: [], signals: [], capabilities: [] },
+  })[0]?.ir.assertions.find(a => a.id === "visible");
+  const ctx = { page, network: [], resolveRequestRef: () => undefined };
+  const first = await snapshot("<h1>Good morning, Sam</h1><h5>Audit reports</h5>");
+  const title = generate(first)!;
+  assert.deepEqual(title.target, { role: "heading", name: "Audit reports" });
+  const later = await snapshot("<h1>晚上好，测试员</h1><h6>Audit reports</h6>");
+  assert.deepEqual(generate(later), title);
+  assert.equal(pageShape(first, []).fingerprint, pageShape(later, []).fingerprint);
+  assert.equal((await runUiAssertion(title, ctx)).passed, true);
+  const changed = await snapshot("<h1>Good evening, Sam</h1><h6>Draft reports</h6><p>Audit reports</p>");
+  assert.notEqual(pageShape(first, []).fingerprint, pageShape(changed, []).fingerprint);
+  assert.equal((await runUiAssertion(title, ctx)).passed, false);
+  assert.equal(generate(await snapshot("<h1>Good afternoon, Sam</h1>")), undefined);
+  assert.equal(generate(await snapshot("<h2>早安，测试员</h2>")), undefined);
+  const button = '<button aria-label="Export options"><svg></svg></button>';
+  const icon = generate(await snapshot(button))!;
+  assert.deepEqual(icon.target, { role: "button", name: "Export options" });
+  assert.equal((await runUiAssertion(icon, ctx)).passed, true);
+  assert.equal(generate(await snapshot("<nav>" + button + "</nav>" + button)), undefined);
+  assert.equal(generate(await snapshot("<nav>" + button + "</nav>")), undefined);
+  assert.equal(generate(await snapshot('<button aria-label="Collapse panel" aria-expanded="true"></button>')), undefined);
+  await snapshot('<p>Export options</p><button aria-label="Export options preview"></button>');
+  assert.equal((await runUiAssertion(icon, ctx)).passed, false);
 });
 
 test("cold learning, restart, reuse, new menu and control: no duplicate browser exploration", async t => {

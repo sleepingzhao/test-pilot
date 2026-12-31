@@ -8,6 +8,7 @@ import type { Locator } from "@testpilot/test-ir";
 import type { DiscoveryFailure } from "./autopilot-analysis.js";
 import { loginPilotPage } from "./pilot-intake-snapshot.js";
 import { loginRealPage, redactRealCredentialHints } from "./real-login.js";
+import { isVolatileHeading } from "./read-only-suite.js";
 import { digest, hasSensitiveValue, inScope, safePath, type Scope } from "./autopilot-scope.js";
 import type { LearnedPage, Memory, PageRef } from "./autopilot-memory.js";
 import type { StoredTest } from "./store.js";
@@ -95,7 +96,8 @@ export function pageShape(surface: SurfaceSnapshot, links: Destination[]): Learn
   const controls = controlTargets(surface).map(controlKey);
   const parts = surface.elements
     .filter(el => !el.inNav && !["row", "cell", "listitem", "option", "link", "img", "status", "progressbar", "bar", "presentation"].includes(el.role ?? ""))
-    .map(el => JSON.stringify([el.role, el.inputType, el.placeholder, el.role === "heading" ? el.name : undefined]));
+    .map(el => JSON.stringify([el.role, el.inputType, el.placeholder,
+      el.role === "heading" && !isVolatileHeading(el.name) ? el.name : undefined]));
   const navigation = [...new Set(links.map(pageKey))].sort();
   const fingerprint = digest([
     [...new Set(parts)].sort(), controls, surface.recordList?.role, surface.recordList?.testId,

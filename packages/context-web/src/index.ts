@@ -114,7 +114,7 @@ export async function snapshotPageContext(
     const root = scopeSelector ? document.querySelector(scopeSelector) : document.body;
     if (!root) return { elements: [], texts: [] as string[] };
     const selector =
-      "button, a, input, select, textarea, tr, td, th, li, table, ul, ol, h1, h2, h3, h4, [role], [data-testid]";
+      "button, a, input, select, textarea, tr, td, th, li, table, ul, ol, h1, h2, h3, h4, h5, h6, [role], [data-testid]";
     const nodes: Element[] = [];
     const walk = (scopeRoot: Document | ShadowRoot) => {
       for (const el of Array.from(scopeRoot.querySelectorAll(selector))) nodes.push(el);
@@ -139,6 +139,7 @@ export async function snapshotPageContext(
       inputType?: string;
       placeholder?: string;
       ariaLabel?: string;
+      disclosure?: boolean;
       inNav?: boolean;
     }> = [];
     nodes.forEach((el: Element) => {
@@ -190,6 +191,7 @@ export async function snapshotPageContext(
         inputType,
         ...(placeholder ? { placeholder } : {}),
         ...(ariaLabel ? { ariaLabel } : {}),
+        ...(role === "button" && el.hasAttribute("aria-expanded") ? { disclosure: true } : {}),
         ...(inNav ? { inNav } : {}),
       });
     });

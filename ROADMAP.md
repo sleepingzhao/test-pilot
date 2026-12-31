@@ -146,6 +146,11 @@
 
     _验收：32 + 15 − 9 = 38 条已批准，2 条待审，0 条拦截。Chromium 验证 360px 和 1360px 预览与单次提交。排除发送消息的用例后，实跑 37 条，33 条通过，通讯录预期文本和会议动态问候语各失败 2 条，清理后复查无残留。`pnpm verify` 748 通过、0 失败、5 个既有 TODO，8 条冒烟和 5 个负向探针通过。证据见 `artifacts/verification/v9-4/{merge.json,live.json,browser.json,check.json,cleanup.json,verify.log}`。_
 
+25. [x] **V9-5 稳定页面断言与全量回放（P0）**
+    完整采集标题层级，区分动态问候语与稳定页面标识，识别仅有无障碍名称的控件。验证生成与回放的正反例，变更的用例重新试跑并经过原审批门禁。按 §4 验证并从控制台执行完整回归。
+
+    _验收：5 条用例重新试跑并批准。控制台仅回归 38/38，71 项断言通过，0 重试，双端收发及清理结果经独立会话复核。`pnpm verify` 749 通过、0 失败、5 个既有 TODO，8 条冒烟和 5 个负向探针通过。证据见 `artifacts/verification/v9-5/{result.json,audit.json,case-probes.json,chat-confirmed.json,cleanup.json,console-result.png,verify.log}`。_
+
 ## 3. 明确后置
 
 Android / iOS / Harmony、CI、多项目 / RBAC、自动修复；llm-judge（V1 不做；如未来启用，仅限探索模式，不进入回归门禁）。

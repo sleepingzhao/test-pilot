@@ -18,6 +18,11 @@ const GENERIC_NAMES =
 
 const ITEM_ROLES = new Set(["row", "listitem", "cell", "link", "option"]);
 
+/** A personalized salutation can change between two visits to the same view. */
+export function isVolatileHeading(name?: string): boolean {
+  return !!name && /^(?:(?:早上|上午|中午|下午|傍晚|晚上|凌晨)好|早安|午安|晚安|good\s+(?:morning|afternoon|evening|night))(?=$|[\s,，!！:：])/iu.test(name.trim());
+}
+
 /** Empty, loading and joined rows ("a\tb\tc") are not item values. */
 const EMPTY_STATE_NAME =
   /^(暂无|无数据|没有数据|加载中|正在加载|请稍后|请稍候|no data|no results|nothing here|loading)/i;
@@ -78,6 +83,7 @@ type SnapshotElement = {
   inputType?: string;
   placeholder?: string;
   ariaLabel?: string;
+  disclosure?: boolean;
   /** Inside nav/header/aside: chrome, not list content. */
   inNav?: boolean;
 };
@@ -212,8 +218,10 @@ export function itemLink(
 function stableTarget(
   surface: DetectionReport["surfaces"][number],
   global: Set<string>,
+  allElements = surface.elements,
 ): Locator | undefined {
-  const usable = surfaceElements(surface, global);
+  const usable = surfaceElements(surface, global).filter(e =>
+    e.role !== "heading" || !isVolatileHeading(e.name));
   const byId = usable.find((element) => element.testId);
   if (byId?.testId) return { testId: byId.testId };
   const named = usable
@@ -240,10 +248,15 @@ function stableTarget(
       return roleScore(b) - roleScore(a) || (b.name?.length ?? 0) - (a.name?.length ?? 0);
     });
   const best = named[0];
-  if (!best?.name) return undefined;
-  if (best.role === "heading" || best.role === "columnheader" || best.role === "tab" || best.role === "table" || best.role === "list" || best.role === "listitem" || best.role === "cell") {
+  if (best?.name && (best.role === "heading" || best.role === "columnheader" || best.role === "tab" ||
+      best.role === "table" || best.role === "list" || best.role === "listitem" || best.role === "cell")) {
     return { role: best.role, name: best.name };
   }
+  // Icon-only buttons have an accessible name but no body text. Only assert
+  // visible, unambiguous controls. Never turn their names into click steps.
+  const icon = named.find(e => e.role === "button" && !e.inNav && !e.disclosure && e.ariaLabel === e.name &&
+    allElements.filter(other => other.role === e.role && other.name === e.name).length === 1);
+  if (icon) return { role: "button", name: icon.name };
   return undefined;
 }
 
@@ -345,13 +358,13 @@ export function planReadOnlyCases(input: {
     } : surface;
     // SPA shells frequently reuse the same data-testid on every page title.
     const heading = auto && content.elements.find(e => e.role === "heading" && e.name && e.name.length >= 2 &&
-      e.name.length <= 48 && !GENERIC_NAMES.test(e.name) && !/\d{4,}/.test(e.name) &&
+      e.name.length <= 48 && !GENERIC_NAMES.test(e.name) && !isVolatileHeading(e.name) && !/\d{4,}/.test(e.name) &&
       content.elements.filter(other => other.role === "heading" && other.name === e.name).length === 1);
     const group = auto && content.elements.find(e => e.role === "radiogroup" && e.ariaLabel &&
       e.ariaLabel.length <= 36 && !GENERIC_NAMES.test(e.ariaLabel) &&
       content.elements.filter(other => other.role === e.role && other.ariaLabel === e.ariaLabel).length === 1);
     const stable = heading ? { role: "heading", name: heading.name } :
-      group ? { role: "radiogroup", name: group.ariaLabel } : stableTarget(content, global) ??
+      group ? { role: "radiogroup", name: group.ariaLabel } : stableTarget(content, global, surface.elements) ??
         (auto ? searchTarget(content) : undefined);
     const frameSurface = contentPage
       ? input.profile.frameSurfaces?.find((frame) => frame.route === surface.route)

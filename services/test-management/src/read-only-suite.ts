@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { DetectionReport } from "@testpilot/detect";
 import type { ListRecordScope, Locator, TestIR } from "@testpilot/test-ir";
 import { businessCoverage, routeKey } from "./route-coverage.js";
@@ -30,7 +31,13 @@ const FILTER_LABEL_PREFIX =
   /^(全部|所有|今天|未来|已完成|未完成|进行中|待办事项?|我负责|我创建|我分配|快速访问|概览)/;
 
 function slug(value: string): string {
-  return value.replace(/[^a-z0-9]+/gi, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "page";
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "page";
+}
+
+/** Route text alone collides for non-Latin slugs and similar paths. A scan id is not a scenario id. */
+function routePrefix(scope: string, route: string, content: boolean): string {
+  const hash = createHash("sha256").update(JSON.stringify([scope, route])).digest("hex").slice(0, 16);
+  return `ro-${hash}-${content ? "content-" : ""}${slug(route)}`;
 }
 
 /** Leave approved IR intact, including when an older case only verified reachability. */
@@ -258,11 +265,31 @@ function waitPageSteps(stable: Locator | undefined): TestIR["steps"] {
 }
 
 /**
- * Rule-based read-only drafts for real-target routes that no approved test visits.
+ * Rule-based read-only drafts for an observed surface missing approved checks.
  * Never enables mutation. Structure and filtering claims come from paired assertions; a lone
  * notContains or a single element is not enough to prove a list rendered.
  */
 export { type SnapshotElement };
+
+/** Decide whether a second, authenticated visit could add evidence before opening a browser. */
+export function routesNeedingContent(profile: DetectionReport, tests: StoredTest[]) {
+  const rows = new Map(businessCoverage(profile, tests, "real").map(row => [row.route, row]));
+  const topLevel = new Set(profile.surfaces.filter(surface => surface.recordList && surface.hasSearchInput).map(s => s.route));
+  const frames = new Map((profile.frameSurfaces ?? []).map(frame => [frame.route, frame]));
+  const routes = [...new Set([...topLevel, ...frames.keys()])].filter(path => {
+    const route = routeKey(path);
+    if (route === "/") return false;
+    const row = rows.get(route);
+    const covered = new Set(row?.evidence.map(ref => ref.kind));
+    const frame = frames.get(path);
+    if (frame && !covered.has("route")) return true;
+    if ((topLevel.has(path) || (frame && searchTarget(frame))) &&
+        !(covered.has("searchMatch") && covered.has("searchFilter"))) return true;
+    return !!frame && !covered.has("list") && frame.elements.some(e => ["table", "grid", "list"].includes(e.role ?? "")) ||
+      !!frame && !covered.has("detail") && frame.elements.some(e => e.role === "link" && !e.inNav);
+  });
+  return { topLevel, routes: routes.slice(0, 12) };
+}
 
 export function planReadOnlyCases(input: {
   detectionId: string;
@@ -270,6 +297,8 @@ export function planReadOnlyCases(input: {
   tests: StoredTest[];
   targetMode: "demo" | "custom" | "pilot" | "real";
   limit?: number;
+  /** Explicit opt-in for autonomous, network-guarded generation beyond the legacy real suite. */
+  autonomous?: { scopeKey: string; loginSteps?: TestIR["steps"] };
   /** Standalone snapshots of iframe content routes; replaces shell-frame elements. */
   contentElements?: Record<string, SnapshotElement[]>;
   /** The exact standalone path that produced the snapshot (trailing slash matters). */
@@ -279,10 +308,15 @@ export function planReadOnlyCases(input: {
   /** Repeated block texts from content exploration when element names are missing. */
   contentTexts?: Record<string, string[]>;
 }): ReadOnlyCandidate[] {
-  if (input.targetMode !== "real") return [];
+  const auto = input.autonomous;
+  if (!auto && input.targetMode !== "real") return [];
+  const scope = auto?.scopeKey ?? new URL(input.profile.target.url).origin;
+  const target = input.targetMode === "custom" ? { baseUrl: new URL(input.profile.target.url).href } :
+    { baseUrlRef: input.targetMode === "real" ? "real-env" : input.targetMode === "pilot" ? "pilot-admin" : "staging-console" };
+  const prefix = auto ? "自主测试" : "真实只读";
   const limit = Math.min(Math.max(input.limit ?? 24, 1), 40);
   const coverage = new Map(businessCoverage(input.profile, input.tests, input.targetMode).map(row => [row.route, row]));
-  const approvedIds = new Set(input.tests.filter(t => t.approvalStatus === "approved").map(t => t.id));
+  const approvedIds = new Set(input.tests.filter(t => !auto && t.approvalStatus === "approved").map(t => t.id));
   const frameRoutes = new Set((input.profile.frameSurfaces ?? []).map((frame) => frame.route));
   const surfaces = [
     ...input.profile.surfaces.filter(surface => !frameRoutes.has(surface.route)).map(surface => {
@@ -303,9 +337,17 @@ export function planReadOnlyCases(input: {
 
   for (const surface of surfaces) {
     const contentPage = frameRoutes.has(surface.route);
-    const route = routeKey(surface.route);
-    if (route === "/" || seen.has(route)) continue;
-    const stable = stableTarget(surface, global);
+    const route = auto ? surface.route : routeKey(surface.route);
+    if ((!auto && route === "/") || seen.has(route)) continue;
+    const content = auto ? {
+      ...surface, elements: surface.elements.filter(e => !e.inNav &&
+        !["row", "listitem", "cell", "link", "option", "div", "span"].includes(e.role ?? "")),
+    } : surface;
+    // SPA shells frequently reuse the same data-testid on every page title.
+    const heading = auto && content.elements.find(e => e.role === "heading" && e.name && e.name.length >= 2 &&
+      e.name.length <= 48 && !GENERIC_NAMES.test(e.name) && !/\d{4,}/.test(e.name) &&
+      content.elements.filter(other => other.role === "heading" && other.name === e.name).length === 1);
+    const stable = heading ? { role: "heading", name: heading.name } : stableTarget(content, global);
     const frameSurface = contentPage
       ? input.profile.frameSurfaces?.find((frame) => frame.route === surface.route)
       : undefined;
@@ -324,34 +366,39 @@ export function planReadOnlyCases(input: {
     });
     const headers = columnHeaderTexts(surface, global);
     const link = itemLink(surface, global, itemsFromElementsOnly ? items : []);
-    const row = coverage.get(route);
+    const row = coverage.get(routeKey(route));
     const covered = new Set(row?.evidence.map(ref => ref.kind));
-    const wantLoad = !covered.has("route") || (!!recordList && !covered.has("list"));
+    const wantLoad = (!covered.has("route") && (!auto || !!stable)) || (!!recordList && !covered.has("list"));
     const wantSearch =
       Boolean(search) &&
       (recordList && item && comparisonItem
         ? !covered.has("searchMatch") || !covered.has("searchFilter")
-        : !row?.hasSearchSmoke);
+        : !auto && !row?.hasSearchSmoke);
     const wantDetail =
       itemsFromElementsOnly && Boolean(link) && headers.length > 0 && items.length > 0 && !covered.has("detail");
     if (!wantLoad && !wantSearch && !wantDetail) continue;
     seen.add(route);
-    const baseId = `ro-${slug(input.detectionId)}-${contentPage ? "content-" : ""}${slug(route)}`.slice(0, 110);
+    const baseId = routePrefix(scope, route, contentPage);
     const pageLabel = contentPage ? "内容页" : "";
     const pagePath = input.contentPaths?.[surface.route] ?? surface.route;
     const baseSteps = [{ id: "open", action: "navigate" as const, path: pagePath }];
-    const policy = { screenshots: "never" as const, cleanup: "none" as const };
+    const policy = { screenshots: "never" as const, cleanup: "none" as const, ...(auto ? { readOnlyNetwork: true as const } : {}) };
+    const execution = {
+      ...target,
+      ...(auto?.loginSteps?.length ? { actors: [{ id: "primary", loginSteps: auto.loginSteps }] } : {}),
+    };
+    const routed = route === "/" ? [] : [{ id: "routed", type: "ui" as const, urlIncludes: pagePath, oracle: "human-approved" as const }];
 
     if (wantLoad) {
-      const suffix = recordList && covered.has("route") ? "list" : "load";
+      const suffix = recordList && (auto || covered.has("route")) ? "list" : "load";
       const loadId = `${availablePrefix(baseId, [suffix], approvedIds)}-${suffix}`;
       candidates.push({
         testId: loadId,
-        title: `真实只读·${pageLabel}${route} ${recordList ? "列表验证" : "加载"}`,
+        title: `${prefix}·${pageLabel}${route} ${recordList ? "列表验证" : "加载"}`,
         route,
         kind: "load",
         notes: [
-          contentPage
+          auto ? "从回归页面或同源导航中观察到的内容生成，只验证可见结构与记录。" : contentPage
             ? `由画像中的 iframe 内容页 ${route} 自动生成；独立打开该内容页，断言路由与页面元素`
             : `由画像表面 ${route} 自动生成；断言路由 URL 落到该页面`,
           ...(stable ? ["附加断言目标来自该页面的非全局元素"] : ["该页只有全局元素，未生成可见性断言"]),
@@ -361,10 +408,10 @@ export function planReadOnlyCases(input: {
           id: loadId,
           version: 1,
           platform: "web",
-          baseUrlRef: "real-env",
+          ...execution,
           steps: baseSteps,
           assertions: [
-            { id: "routed", type: "ui", urlIncludes: pagePath, oracle: "human-approved" },
+            ...routed,
             ...(stable ? [{ id: "visible", type: "ui" as const, target: stable, oracle: "human-approved" as const }] : []),
             ...(recordList
               ? [
@@ -389,15 +436,15 @@ export function planReadOnlyCases(input: {
         const needMatch = !covered.has("searchMatch");
         const needFilter = needMatch || !covered.has("searchFilter");
         const suffixes = [...(needMatch ? ["search-match"] : []), ...(needFilter ? ["search-none"] : [])];
-        const prefix = availablePrefix(baseId, suffixes, approvedIds);
+        const searchPrefix = availablePrefix(baseId, suffixes, approvedIds);
         const caseFor = (mode: "match" | "empty"): ReadOnlyCandidate => {
           const match = mode === "match";
-          const id = `${prefix}-search-${match ? "match" : "none"}`;
+          const id = `${searchPrefix}-search-${match ? "match" : "none"}`;
           let query = match ? item : "zzqqxx";
           while (!match && [item, comparisonItem].some(text => text.toLowerCase().includes(query))) query += "z";
           return {
             testId: id,
-            title: `真实只读·${pageLabel}${route} 搜索${match ? "命中" : "过滤"}`,
+            title: `${prefix}·${pageLabel}${route} 搜索${match ? "命中" : "过滤"}`,
             route,
             kind: "search",
             notes: [
@@ -408,7 +455,7 @@ export function planReadOnlyCases(input: {
               id,
               version: 1,
               platform: "web",
-              baseUrlRef: "real-env",
+              ...execution,
               steps: [
                 ...baseSteps,
                 ...waitPageSteps(stable),
@@ -417,7 +464,7 @@ export function planReadOnlyCases(input: {
                 { id: "search-submit", action: "press", key: "Enter" },
               ],
               assertions: [
-                { id: "routed", type: "ui", urlIncludes: pagePath, oracle: "human-approved" },
+                ...routed,
                 {
                   id: match ? "match" : "filtered",
                   type: "ui",
@@ -454,7 +501,7 @@ export function planReadOnlyCases(input: {
             id: smokeId,
             version: 1,
             platform: "web",
-            baseUrlRef: "real-env",
+            ...execution,
             steps: smokeSteps,
             assertions: [
               { id: "routed", type: "ui", urlIncludes: pagePath, oracle: "human-approved" },
@@ -475,7 +522,7 @@ export function planReadOnlyCases(input: {
       ];
       candidates.push({
         testId: detailId,
-        title: `真实只读·${pageLabel}${route} 详情`,
+        title: `${prefix}·${pageLabel}${route} 详情`,
         route,
         kind: "detail",
         notes: [
@@ -486,7 +533,7 @@ export function planReadOnlyCases(input: {
           id: detailId,
           version: 1,
           platform: "web",
-          baseUrlRef: "real-env",
+          ...execution,
           steps: detailSteps,
           assertions: [
             {

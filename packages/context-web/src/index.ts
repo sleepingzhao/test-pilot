@@ -6,9 +6,13 @@ import type { PageContext } from "@testpilot/planner";
  * Only visible elements are included: hidden dialogs on a dashboard otherwise
  * fill the list and push the form the user just opened past the cutoff.
  */
-export async function snapshotPageContext(page: Page, scope?: string): Promise<PageContext> {
+export async function snapshotPageContext(
+  page: Page,
+  scope?: string,
+  options?: { includeRepeatedText?: boolean; skipRecordControls?: boolean },
+): Promise<PageContext> {
   const url = page.url();
-  const snapshot = await page.evaluate((scopeSelector) => {
+  const snapshot = await page.evaluate(({ scopeSelector, includeRepeatedText, skipRecordControls }) => {
     const extractRepeatedBlockTexts = (scopeRoot: Element): string[] => {
       try {
         const skipContainer =
@@ -163,6 +167,8 @@ export async function snapshotPageContext(page: Page, scope?: string): Promise<P
         select: "combobox",
       };
       const role = el.getAttribute("role") ?? roleByTag[tag] ?? tag;
+      if (skipRecordControls && ["button", "textbox", "searchbox", "checkbox", "combobox", "heading"].includes(role) &&
+          el.closest("tr, li, [role='row'], [role='listitem']")) return;
       const inputType = tag === "input" ? el.getAttribute("type") ?? "text" : undefined;
       const ariaLabel = el.getAttribute("aria-label") ?? undefined;
       const placeholder = el.getAttribute("placeholder") ?? undefined;
@@ -187,9 +193,12 @@ export async function snapshotPageContext(page: Page, scope?: string): Promise<P
         ...(inNav ? { inNav } : {}),
       });
     });
-    const texts = extractRepeatedBlockTexts(root);
+    const texts = includeRepeatedText ? extractRepeatedBlockTexts(root) : [];
     return { elements: out, texts };
-  }, scope ?? "");
+  }, {
+    scopeSelector: scope ?? "", includeRepeatedText: options?.includeRepeatedText !== false,
+    skipRecordControls: !!options?.skipRecordControls,
+  });
 
   return { url, elements: snapshot.elements, texts: snapshot.texts };
 }

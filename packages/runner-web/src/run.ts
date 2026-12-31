@@ -6,6 +6,7 @@ import { classifyFailure, createEvidenceCollector, maxRunAttempts, redactForEvid
 import type { RunEnvironment } from "@testpilot/fixtures";
 import { buildReadonlyDbClient, buildAgentTraceClient, getDbConfigBundle, getAgentConfigBundle, resolveBaseUrl, resolveFixtureRefs, resolveRequestRef, resolveUploadFixturePath, resolveValueRefs } from "@testpilot/fixtures";
 import { executeSelectCascader } from "./select-cascader.js";
+import { assertReadOnlyClick, withinNavigationRoot } from "./read-only-navigation.js";
 import {
   assignResponseVariables,
   lookupProcessEnv,
@@ -91,6 +92,12 @@ export type RunOptions = {
    * Install only after the login hook and actor login steps so SSO form POST can complete.
    */
   readOnlyNetwork?: boolean;
+  /** Job-owned browser. Every case, retry and actor still gets a fresh context. */
+  browser?: Browser;
+  /** Cancelling a case closes only its own contexts. */
+  signal?: AbortSignal;
+  /** Optional passive observation of the primary page after assertions, before teardown. */
+  observePage?: (page: Page, status: RunStatus) => Promise<void>;
 };
 
 type AssertionResult = Awaited<ReturnType<typeof runAssertion>>;
@@ -144,8 +151,14 @@ async function captureFinalSignals(page: Page): Promise<string[]> {
   return (raw as string[]).map((text) => redactStringBody(text));
 }
 
-async function resolveStepLocator(root: LocatorRoot, target: TargetLocator, timeoutMs = 4_000) {
+async function resolveStepLocator(root: LocatorRoot, target: TargetLocator, timeoutMs = 4_000, strict = false) {
   const candidates = locatorCandidates(root, target);
+  if (strict) {
+    // Do not turn a missing control into a click on the first similar piece of text.
+    const exact = candidates[0]!;
+    await exact.waitFor({ state: "visible", timeout: timeoutMs });
+    return exact;
+  }
   for (let i = 0; i < candidates.length; i++) {
     const loc = candidates[i]!;
     try {
@@ -208,6 +221,7 @@ export function resolveSameOriginRequestUrl(path: string | undefined, baseUrl: s
 
 type ExecuteStepOptions = {
   failOnHttpError?: boolean;
+  navigationRoot?: URL;
 };
 
 async function executeStep(
@@ -233,15 +247,21 @@ async function executeStep(
         if (!path.startsWith("http") && !baseUrl) {
           throw new Error("navigate requires baseUrl or absolute path");
         }
-        await page.goto(url, { waitUntil: "domcontentloaded", timeout: navTimeoutMs() });
+        const response = await page.goto(url, { waitUntil: "domcontentloaded", timeout: navTimeoutMs() });
+        if (options?.navigationRoot) {
+          const hashChange = !response && new URL(url).hash && page.url() === url;
+          if (!hashChange && !response?.ok()) throw new Error("页面加载失败，HTTP " + (response?.status() ?? "无响应"));
+          if (!withinNavigationRoot(new URL(page.url()), options.navigationRoot)) throw new Error("页面跳转超出测试范围");
+        }
         await page
-          .waitForFunction("document.body && document.body.innerText.trim().length > 0", { timeout: 20_000 })
+          .waitForFunction("document.body && document.body.innerText.trim().length > 0", undefined, { timeout: 20_000 })
           .catch(() => undefined);
         break;
       }
       case "click": {
         if (!step.target) throw new Error("click requires target");
-        const loc = await resolveStepLocator(root, step.target);
+        const loc = await resolveStepLocator(root, step.target, 4_000, !!options?.navigationRoot);
+        if (options?.navigationRoot) await assertReadOnlyClick(loc, options.navigationRoot);
         await loc.click({ timeout: 15_000 });
         break;
       }
@@ -250,7 +270,7 @@ async function executeStep(
         const raw = step.value ?? (step.valueRef ? refs[step.valueRef] : undefined);
         if (raw === undefined) throw new Error("fill requires value or resolvable valueRef");
         const value = raw.replace(/\{\{runId\}\}/g, runId);
-        const loc = await resolveStepLocator(root, step.target);
+        const loc = await resolveStepLocator(root, step.target, 4_000, !!options?.navigationRoot);
         await loc.fill(value, { timeout: 15_000 });
         break;
       }
@@ -274,11 +294,11 @@ async function executeStep(
             throw new Error("Expected baseline records were not visible in the search results container");
           }
         } else if (step.target) {
-          await resolveStepLocator(root, step.target, 15_000);
+          await resolveStepLocator(root, step.target, 15_000, !!options?.navigationRoot);
         } else {
           await page.waitForLoadState("domcontentloaded");
           await page
-            .waitForFunction("document.body && document.body.innerText.trim().length > 0", { timeout: 20_000 })
+            .waitForFunction("document.body && document.body.innerText.trim().length > 0", undefined, { timeout: 20_000 })
             .catch(() => undefined);
         }
         break;
@@ -549,6 +569,12 @@ function readOnlyBlockedMessage(step: TestStep): string | undefined {
 
 type ReadOnlyGuardStats = { blockedRequests: number };
 
+function navigationRoot(ir: TestIR, baseUrl: string): URL | undefined {
+  if (!ir.policy?.readOnlyNetwork) return;
+  // Autonomous custom IR retains the application's prefix in its explicit base URL.
+  return new URL(ir.baseUrl ? baseUrl : new URL(baseUrl).origin);
+}
+
 function applyReadOnlyWebSocketGuardInPage(): void {
   const g = globalThis as typeof globalThis & { __testpilotReadOnlyWs?: boolean };
   if (g.__testpilotReadOnlyWs) return;
@@ -563,14 +589,17 @@ function applyReadOnlyWebSocketGuardInPage(): void {
  * Real-environment read-only guard: abort non-safe HTTP in the browser and block WS sends.
  * Must run after login (which may need form POST) and before test steps.
  */
-async function installReadOnlyNetworkGuard(
+export async function installReadOnlyNetworkGuard(
   context: BrowserContext,
   page: Page,
   stats?: ReadOnlyGuardStats,
+  root?: URL,
 ): Promise<void> {
   await context.route("**/*", (route) => {
-    const method = route.request().method().toUpperCase();
-    if (READ_ONLY_HTTP_METHODS.has(method)) {
+    const request = route.request();
+    const method = request.method().toUpperCase();
+    const external = root && request.isNavigationRequest() && !withinNavigationRoot(new URL(request.url()), root);
+    if (READ_ONLY_HTTP_METHODS.has(method) && !external) {
       void route.continue();
       return;
     }
@@ -578,13 +607,18 @@ async function installReadOnlyNetworkGuard(
     void route.abort("blockedbyclient");
   });
   await context.addInitScript(applyReadOnlyWebSocketGuardInPage);
+  if (stats) context.on("console", msg => {
+    if (msg.text() === "[testpilot] read-only mode: WebSocket send blocked") stats.blockedRequests++;
+  });
   await page.evaluate(applyReadOnlyWebSocketGuardInPage);
 }
 
 export async function runTestIR(ir: TestIR, options: RunOptions): Promise<RunResult> {
+  if (ir.policy?.readOnlyNetwork) options = { ...options, readOnlyNetwork: true };
   const maxAttempts = maxRunAttempts(ir.policy?.retry);
   let last: RunResult | undefined;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    options.signal?.throwIfAborted();
     last = await runTestIROnce(ir, {
       ...options,
       runId: attempt === 1 ? options.runId : `${options.runId ?? `run_${Date.now()}`}_r${attempt}`,
@@ -698,6 +732,7 @@ async function runMainStep(
     vars,
     templateSecrets,
     evidence.recordNetworkEntry,
+    { navigationRoot: navigationRoot(ir, baseUrl) },
   );
   const result: StepResult = { ...executed };
   if (actorId !== "primary") result.actor = actorId;
@@ -729,7 +764,31 @@ async function runMainStep(
   return result;
 }
 
+type AttemptResources = { owned?: Browser; contexts: BrowserContext[] };
+
 async function runTestIROnce(ir: TestIR, options: RunOptions): Promise<RunResult> {
+  const resources: AttemptResources = { contexts: [] };
+  const close = async () => {
+    if (resources.owned) await resources.owned.close().catch(() => undefined);
+    else await Promise.allSettled(resources.contexts.map(context => context.close()));
+  };
+  let cancelling: Promise<void> | undefined;
+  const cancel = () => { cancelling = close(); };
+  options.signal?.addEventListener("abort", cancel, { once: true });
+  try {
+    const result = await executeAttempt(ir, options, resources);
+    options.signal?.throwIfAborted();
+    return result;
+  } finally {
+    options.signal?.removeEventListener("abort", cancel);
+    // Playwright's second close() can resolve before the first has removed the
+    // context. Await the first one, then cover resources created during abort.
+    await cancelling;
+    await close();
+  }
+}
+
+async function executeAttempt(ir: TestIR, options: RunOptions, resources: AttemptResources): Promise<RunResult> {
   const wallStart = Date.now();
   const runId = options.runId ?? `run_${Date.now()}`;
   const startedAt = new Date().toISOString();
@@ -762,10 +821,16 @@ async function runTestIROnce(ir: TestIR, options: RunOptions): Promise<RunResult
   );
 
   try {
-    browser = await chromium.launch({ headless: options.headless ?? true });
+    browser = options.browser;
+    if (!browser?.isConnected()) {
+      browser = resources.owned = await chromium.launch({ headless: options.headless ?? true });
+    }
     for (const def of actorDefs) {
+      options.signal?.throwIfAborted();
       const baseUrl = resolveActorBaseUrl(def, ir, options.env);
-      const context = await browser.newContext();
+      const context = await browser.newContext(options.readOnlyNetwork ? { serviceWorkers: "block" } : {});
+      resources.contexts.push(context);
+      options.signal?.throwIfAborted();
       const page = await context.newPage();
       const evidence =
         def.id === "primary"
@@ -849,12 +914,13 @@ async function runTestIROnce(ir: TestIR, options: RunOptions): Promise<RunResult
   // Login hook may POST credentials; actor loginSteps may POST too — guard applies to test steps only.
   if (status === "passed" && options.readOnlyNetwork) {
     for (const session of sessions.values()) {
-      await installReadOnlyNetworkGuard(session.context, session.page, readOnlyStats);
+      await installReadOnlyNetworkGuard(session.context, session.page, readOnlyStats, navigationRoot(ir, session.baseUrl));
     }
   }
 
     if (status === "passed") {
       for (const step of ir.steps) {
+        options.signal?.throwIfAborted();
         const result = await runMainStep(
           ir,
           step,
@@ -962,6 +1028,21 @@ async function runTestIROnce(ir: TestIR, options: RunOptions): Promise<RunResult
   }
 
   const primarySession = sessions.get("primary");
+  options.signal?.throwIfAborted();
+  if (ir.policy?.readOnlyNetwork && status === "passed") {
+    for (const session of sessions.values()) {
+      if (session.page.url() !== "about:blank" &&
+          !withinNavigationRoot(new URL(session.page.url()), navigationRoot(ir, session.baseUrl)!)) {
+        status = "failed";
+        runNotes = "页面跳转超出测试范围";
+      }
+    }
+    if (readOnlyStats?.blockedRequests) status = "failed";
+  }
+  if (options.observePage && primarySession && !loginHookFailed && steps.some(s => s.status === "passed")) {
+    // Observation must never change an assertion result or prevent cleanup.
+    try { await options.observePage(primarySession.page, status); } catch { /* best effort */ }
+  }
   let cleanup: CleanupResult | undefined;
   const primaryStatusBeforeCleanup = status;
   if (shouldRunTeardown(ir, primaryStatusBeforeCleanup)) {
@@ -1008,42 +1089,38 @@ async function runTestIROnce(ir: TestIR, options: RunOptions): Promise<RunResult
           });
   const failureKind = mergeFailureKind(primaryStatusBeforeCleanup, primaryFailureKind, cleanup);
   if (status !== "passed" && readOnlyBlockedRequests > 0) {
-    const note = `只读模式：已阻止 ${readOnlyBlockedRequests} 个写请求，断言结果可能受此影响`;
+    const note = `只读模式：已阻止 ${readOnlyBlockedRequests} 个写请求或越界导航，断言结果可能受此影响`;
     runNotes = runNotes ? `${runNotes}; ${note}` : note;
   }
 
-  try {
-    const primaryEvidence = primarySession?.evidence ?? sessions.values().next().value?.evidence;
-    const artifacts = primaryEvidence ? await primaryEvidence.finalize(status) : { runId, dir: join(artifactsRoot, runId), artifacts: [] };
-    for (const session of sessions.values()) {
-      if (session.id === "primary") continue;
-      const actorArtifacts = await session.evidence.finalize(status);
-      artifacts.artifacts.push(...actorArtifacts.artifacts);
-    }
-    return {
-      runId,
-      testId: ir.id,
-      testVersion: ir.version,
-      status,
-      startedAt,
-      completedAt: new Date().toISOString(),
-      steps,
-      assertions: assertionResults,
-      artifacts: runNotes ? { ...artifacts, notes: runNotes } : artifacts,
-      metrics: {
-        durationMs: Date.now() - wallStart,
-        llmTokensUsed: 0,
-        failureKind,
-        attemptCount: 1,
-      },
-      actorMode,
-      ...(options.readOnlyNetwork ? { readOnly: true } : {}),
-      ...(options.realTarget ? { realTarget: true } : {}),
-      ...(readOnlyBlockedRequests > 0 ? { readOnlyBlockedRequests } : {}),
-      finalSignals,
-      cleanup,
-    };
-  } finally {
-    await browser?.close();
+  const primaryEvidence = primarySession?.evidence ?? sessions.values().next().value?.evidence;
+  const artifacts = primaryEvidence ? await primaryEvidence.finalize(status) : { runId, dir: join(artifactsRoot, runId), artifacts: [] };
+  for (const session of sessions.values()) {
+    if (session.id === "primary") continue;
+    const actorArtifacts = await session.evidence.finalize(status);
+    artifacts.artifacts.push(...actorArtifacts.artifacts);
   }
+  return {
+    runId,
+    testId: ir.id,
+    testVersion: ir.version,
+    status,
+    startedAt,
+    completedAt: new Date().toISOString(),
+    steps,
+    assertions: assertionResults,
+    artifacts: runNotes ? { ...artifacts, notes: runNotes } : artifacts,
+    metrics: {
+      durationMs: Date.now() - wallStart,
+      llmTokensUsed: 0,
+      failureKind,
+      attemptCount: 1,
+    },
+    actorMode,
+    ...(options.readOnlyNetwork ? { readOnly: true } : {}),
+    ...(options.realTarget ? { realTarget: true } : {}),
+    ...(readOnlyBlockedRequests > 0 ? { readOnlyBlockedRequests } : {}),
+    finalSignals,
+    cleanup,
+  };
 }

@@ -57,7 +57,7 @@ export function pilotSecretsConfigured(): boolean {
 /** Env keys referenced by the IR that are currently missing or empty. */
 export function missingEnvRefs(ir: TestIR): string[] {
   const missing = new Set<string>();
-  for (const step of ir.steps) {
+  for (const step of [...ir.steps, ...(ir.teardownSteps ?? []), ...(ir.actors ?? []).flatMap(actor => actor.loginSteps ?? [])]) {
     if (!step.valueRef) continue;
     if (!step.valueRef.startsWith("env.") && !step.valueRef.startsWith("fixture.")) continue;
     const key = resolveValueRefEnvKey(step.valueRef);
@@ -110,7 +110,13 @@ export function resolveIrBaseUrl(ir: TestIR, env: RunEnvironment): string {
 export function uniqueTargetBaseUrls(tests: Array<{ ir: TestIR }>, env: RunEnvironment): string[] {
   const urls = new Set<string>();
   for (const t of tests) {
-    urls.add(resolveIrBaseUrl(t.ir, env));
+    const base = resolveIrBaseUrl(t.ir, env);
+    urls.add(base);
+    for (const actor of t.ir.actors ?? []) {
+      if (actor.baseUrl || actor.baseUrlRef) {
+        urls.add(resolveIrBaseUrl({ ...t.ir, baseUrl: actor.baseUrl, baseUrlRef: actor.baseUrlRef }, env));
+      }
+    }
   }
   return [...urls];
 }
@@ -119,7 +125,7 @@ export function uniqueTargetBaseUrls(tests: Array<{ ir: TestIR }>, env: RunEnvir
 export function absoluteStepUrls(tests: Array<{ ir: TestIR }>): string[] {
   const urls = new Set<string>();
   for (const t of tests) {
-    for (const step of t.ir.steps ?? []) {
+    for (const step of [...t.ir.steps, ...(t.ir.teardownSteps ?? []), ...(t.ir.actors ?? []).flatMap(a => a.loginSteps ?? [])]) {
       const path = step.path ?? "";
       if (step.action === "navigate" && /^https?:\/\//i.test(path)) urls.add(path);
     }

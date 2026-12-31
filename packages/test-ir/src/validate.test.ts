@@ -730,6 +730,18 @@ test("accepts frame selectors on steps and assertions", () => {
   assert.equal(result.ok, true);
 });
 
+test("the explicit read-only policy cannot also request mutation", () => {
+  const valid = (policy: object) => validateTestIR({
+    id: "passive", version: 1, platform: "web", policy,
+    steps: [{ id: "start", action: "navigate", path: "/" }],
+    assertions: [{ type: "ui", target: { testId: "table" }, oracle: "human-approved" }],
+  }).ok;
+  assert.equal(valid({ readOnlyNetwork: true }), true);
+  assert.equal(valid({ readOnlyNetwork: true, allowMutation: false }), true);
+  assert.equal(valid({ readOnlyNetwork: true, allowMutation: true }), false);
+  assert.equal(valid({ readOnlyNetwork: "true" }), false);
+});
+
 test("listRecords requires a supported container and a strong UI count", () => {
   const input = {
     id: "visible-records",

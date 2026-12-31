@@ -29,6 +29,13 @@ const minimalIr = (
   actors: undefined,
 });
 
+test("the IR's explicit read-only policy also covers custom origins", () => {
+  withEnv({ TESTPILOT_READONLY: undefined }, () => {
+    const options = runOptionsFor("http://127.0.0.1:9876", "run_1", "artifacts", minimalIr({ readOnlyNetwork: true }));
+    assert.equal(options.readOnlyNetwork, true);
+  });
+});
+
 test("shouldReadOnlyNetwork: off by default even on a real origin", () => {
   withEnv({ TESTPILOT_REAL_BASE_URL: "https://real.example.com", TESTPILOT_READONLY: undefined }, () => {
     assert.equal(shouldReadOnlyNetwork("https://real.example.com/workspace", undefined), false);
@@ -124,5 +131,20 @@ test("runOptionsFor honors a primary actor's own baseUrl", () => {
       actors: [{ id: "primary", baseUrl: "https://real.example.com" }],
     });
     assert.equal(opts.realTarget, true);
+  });
+});
+
+test("primary actor ref wins over the IR base URL for login and the evidence policy", () => {
+  withEnv({ TESTPILOT_REAL_BASE_URL: "https://real.example.com" }, () => {
+    const options = runOptionsFor(DEMO_BASE_URL, "run", "/tmp/art", {
+      baseUrl: DEMO_BASE_URL, actors: [{ id: "primary", baseUrlRef: "real-env" }],
+    });
+    assert.equal(options.realTarget, true);
+    assert.equal(typeof options.login, "function");
+    const demo = runOptionsFor(DEMO_BASE_URL, "run", "/tmp/art", {
+      baseUrl: "https://real.example.com", actors: [{ id: "primary", baseUrlRef: "staging-console" }],
+    });
+    assert.equal(demo.realTarget, undefined);
+    assert.equal(demo.login, undefined);
   });
 });

@@ -30,7 +30,7 @@
 ## 1. 红线
 
 - 自动批准只在 `TESTPILOT_AUTO_APPROVE=1` 显式开启、用例试跑通过、且通过强断言门禁时生效；不放宽弱断言门禁；不为让测试通过而改断言。
-- 回归零 LLM；AI 只用于生成与探索，不参与通过/失败。
+- 已批准的步骤和断言由执行器确定性回放。自主测试可以按需请模型分析新问题，复用已知分析，模型不驱动已知界面、不判定通过/失败、不修改审批。
 - 真实环境默认按正常请求运行；只读网络门禁由 `TESTPILOT_READONLY=1` 显式开启；密钥只放 `.env`，不进入 IR、日志、证据或 LLM prompt。
 - 不改安全默认值：`127.0.0.1` 绑定、CORS 白名单、目标白名单、远程 token。
 
@@ -125,6 +125,16 @@
 
     _证据：Chromium 在 1440、800、390 和 320px 宽度实测首页、用例列表、创建表单、系统画像及审阅。练习用例可运行并打开证据；窄屏审阅操作可见，业务覆盖表格在卡片内滚动。`pnpm verify` → `ci-local: OK`（694 通过、0 失败、5 个既有 TODO，8 条 demo 冒烟、5 个 Provider 负向探针）。截图和日志在 `artifacts/verification/v8-8/`。_
 
+
+21. [x] **V9-1 在 Windows 跑通本地验证（P0）**
+    现有 `pnpm verify` 在 Windows 上直接启动 pnpm 时报 ENOENT。修正 `scripts/ci-local.mjs`、`scripts/demo-smoke.mjs` 的子进程入口及门禁中依赖 POSIX 的测试夹具。按 §4 在本机运行完整 `pnpm verify`，保留正反用例，不跳过门禁。
+
+    _证据：Windows 本机 `pnpm verify` → `ci-local: OK`，694 通过、0 失败、0 跳过、5 个既有 TODO，8 条冒烟和 5 个负向探针。日志在 `artifacts/verification/v9-1/verify.log`。验证了 `scripts/local.ps1` 的仓库内 Chromium 路径和退出后环境变量恢复。_
+
+22. [x] **V9-2 自主测试与增量补测（P0）**
+    按本次需求把「零 LLM」从产品目标调整为「已学会的操作无需模型重复执行」。在 `packages/{test-ir,runner-web,context-web,detect,fixtures}`、`services/test-management/src/{autopilot*,routes,run-env,read-only-*,store,pilot-intake-snapshot}`、`apps/console/src`、`scripts/{autopilot*,ci-local}.mjs` 及相关文档中实现。按目标隔离学习记录，正常回归实际执行已批准用例，从现有页面观察变化，只为缺口生成并试跑只读用例，失败与草稿单独报告。模型仅按需协助分析。复用同一轮的浏览器进程，每次测试隔离上下文。验证 §4 和本地 Chromium 夹具首轮、重复、页面及导航变化、模拟登录、未审批、失败、模型回退、超时及跨环境隔离，跑完整 `pnpm verify`。
+
+    _证据：`pnpm verify` → `ci-local: OK`，730 通过、0 失败、0 跳过、5 个既有 TODO，8 条冒烟和 5 个负向探针。隔离练习环境首轮 16/16，另通过试跑与审批 3 条，第二轮 19/19，额外探索、试跑及模型调用各 0。模拟页面标题故障连续两轮均失败，模型只调用一次，恢复页面后通过。Chromium 实测 320–1440px、审阅、批次与失败证据。日志与截图见 `artifacts/verification/v9-2/` 下的 `verify-final.log`、`console-release.log`、`auto-demo-2-finished.png`、`failure-evidence.png`、`login.log`、`group.log`。_
 
 ## 3. 明确后置
 

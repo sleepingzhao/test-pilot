@@ -323,6 +323,10 @@
     "policy": {
       "type": "object",
       "additionalProperties": false,
+      "not": {
+        "required": ["readOnlyNetwork", "allowMutation"],
+        "properties": { "allowMutation": { "const": true } }
+      },
       "properties": {
         "screenshots": {
           "type": "string",
@@ -349,6 +353,9 @@
         },
         "allowMutation": {
           "type": "boolean"
+        },
+        "readOnlyNetwork": {
+          "const": true
         }
       }
     }

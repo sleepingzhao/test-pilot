@@ -4,7 +4,7 @@ import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import type { BrowserContext, Page } from "playwright";
+import { chromium, type BrowserContext, type Page } from "playwright";
 import type { TestIR } from "@testpilot/test-ir";
 import { WebSocketServer, type WebSocket } from "ws";
 import { runTestIR } from "./run.js";
@@ -159,6 +159,144 @@ test("readOnlyNetwork: GET request step succeeds; POST fails before network", as
     assert.equal(run.readOnly, true);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("pinned IR guards standalone replays and a passive observer cannot change the verdict", async () => {
+  const { server, metrics } = createReadOnlyFixture();
+  const baseUrl = `http://127.0.0.1:${await listen(server)}`;
+  const artifactsDir = await mkdtemp(join(tmpdir(), "tp-passive-"));
+  try {
+    const ir = baseIr(baseUrl, [{ id: "open", action: "navigate", path: "/" }]);
+    ir.policy = { readOnlyNetwork: true, screenshots: "never" };
+    const seen: string[] = [];
+    const options = {
+      env: { baseUrl }, artifactsDir, readOnlyNetwork: false,
+      observePage: async (page: Page) => {
+        seen.push(await page.title());
+        throw new Error("observation unavailable");
+      },
+    };
+    const pass = await runTestIR(ir, options);
+    assert.equal(pass.status, "passed");
+    assert.equal(pass.readOnly, true);
+    assert.equal(seen.length, 1);
+    ir.steps.push({ id: "write", action: "click", target: { testId: "post-btn" } });
+    const blocked = await runTestIR(ir, options);
+    assert.equal(blocked.status, "failed");
+    assert.equal(blocked.readOnlyBlockedRequests, 1);
+    assert.equal(blocked.metrics.failureKind, "ENVIRONMENT");
+    assert.equal(metrics.postCount, 0);
+    assert.equal(seen.length, 2);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+test("a job may reuse Chromium but never cookies or localStorage across cases, including cancellation", async () => {
+  const { server } = createReadOnlyFixture();
+  const baseUrl = `http://127.0.0.1:${await listen(server)}`;
+  const artifactsDir = await mkdtemp(join(tmpdir(), "tp-pool-"));
+  const browser = await chromium.launch();
+  const external = await browser.newPage();
+  const options = { browser, artifactsDir, env: { baseUrl } };
+  const ir = baseIr(baseUrl, [{ id: "open", action: "navigate", path: "/" }]);
+  const observed: string[] = [];
+  try {
+    for (const runId of ["alpha", "beta"]) {
+      const result = await runTestIR(ir, {
+        ...options, runId, observePage: async page => {
+          observed.push(await page.evaluate("document.cookie + ':' + localStorage.length"));
+          await page.evaluate("document.cookie = 'fixture=first'; localStorage.setItem('fixture', 'test')");
+        },
+      });
+      assert.equal(result.status, "passed");
+      assert.deepEqual(browser.contexts(), [external.context()]);
+    }
+    assert.deepEqual(observed, [":0", ":0"]);
+    const controller = new AbortController();
+    await assert.rejects(runTestIR(ir, {
+      ...options, runId: "cancel", signal: controller.signal,
+      login: async page => {
+        controller.abort();
+        await page.waitForTimeout(5000);
+      },
+    }), { name: "AbortError" });
+    assert.deepEqual(browser.contexts(), [external.context()]);
+    assert.equal(external.isClosed(), false);
+    assert.equal((await runTestIR(ir, { ...options, runId: "after" })).status, "passed");
+  } finally {
+    await browser.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+test("pinned navigation rejects error documents and other applications sharing a host", async () => {
+  const seen: string[] = [];
+  const server = createServer((req, res) => {
+    seen.push(req.url!);
+    res.writeHead(req.url === "/app/broken" ? 500 : 200, { "content-type": "text/html" });
+    res.end("<h1>read-only-fixture</h1>");
+  });
+  const baseUrl = `http://127.0.0.1:${await listen(server)}/app`;
+  const artifactsDir = await mkdtemp(join(tmpdir(), "tp-root-"));
+  const run = (path: string) => runTestIR({
+    ...baseIr(baseUrl, [{ id: "open", action: "navigate", path }]),
+    policy: { readOnlyNetwork: true, screenshots: "never" },
+  }, { artifactsDir, env: { baseUrl } });
+  try {
+    assert.equal((await run("/app/main")).status, "passed");
+    const broken = await run("/app/broken");
+    assert.equal(broken.status, "failed");
+    assert.match(broken.steps[0]?.message ?? "", /HTTP 500/);
+    const outside = await run("/application");
+    assert.equal(outside.status, "failed");
+    assert.equal(outside.readOnlyBlockedRequests, 1);
+    assert.ok(!seen.includes("/application"));
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+test("a learned click must still be unambiguous, non-submitting and in scope", async () => {
+  const seen: string[] = [];
+  let body = "";
+  const server = createServer((req, res) => {
+    seen.push(req.url!);
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end("<h1>read-only-fixture</h1>" + body);
+  });
+  const baseUrl = `http://127.0.0.1:${await listen(server)}/app`;
+  const artifactsDir = await mkdtemp(join(tmpdir(), "tp-safe-click-"));
+  const browser = await chromium.launch();
+  const run = (html: string) => {
+    body = html;
+    return runTestIR({
+      ...baseIr(baseUrl, [
+        { id: "open", action: "navigate", path: "/app" },
+        { id: "go", action: "click", target: { testId: "previous-tab" } },
+      ]),
+      policy: { readOnlyNetwork: true, screenshots: "never" },
+    }, { browser, artifactsDir, env: { baseUrl } });
+  };
+  try {
+    const tab = '<button data-testid="previous-tab">Overview</button>';
+    assert.equal((await run(tab)).status, "passed");
+    for (const html of [
+      tab + tab, '<form action="/app/save">' + tab + "</form>",
+      '<a href="/unrelated" data-testid="previous-tab">Overview</a>',
+      '<a href="/app/delete" data-testid="previous-tab">Overview</a>',
+      '<a href="/app/#/logout" data-testid="previous-tab">Overview</a>',
+      '<button data-testid="previous-tab" onclick="location.href=\'/app/confirm\'">Delete item</button>',
+    ]) {
+      const result = await run(html);
+      assert.equal(result.status, "failed", html);
+      assert.equal(result.steps[1]?.status, "failed");
+    }
+    assert.ok(seen.every(path => path === "/app" || path === "/favicon.ico"), JSON.stringify(seen));
+  } finally {
+    await browser.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
   }
 });
 

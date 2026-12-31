@@ -1,4 +1,5 @@
 import type { Frame, Locator, Page } from "playwright";
+import type { Locator as TestLocator } from "@testpilot/test-ir";
 import { observeRecordList, snapshotPageContext } from "@testpilot/context-web";
 import { evaluateCapabilities } from "./rules.js";
 import {
@@ -588,18 +589,46 @@ function domKey(el: DomObservation): string {
   return [el.tag, el.role ?? "", el.name ?? "", el.testId ?? "", el.inputType ?? "", el.ariaLabel ?? "", String(el.contentEditable === true)].join("|");
 }
 
-async function discoverLinks(page: Page): Promise<{ routes: string[]; spa: SpaTarget[] }> {
-  const base = page.url();
-  const raw = (await page.evaluate(DISCOVER_LINKS)) as Array<{
+type NavigationElement = {
     href: string;
     name: string;
     testId?: string;
     role?: string;
     download: boolean;
+    submit?: boolean;
     x?: number;
     width?: number;
     nav?: boolean;
-  }>;
+};
+
+/** Read navigation targets without switching views or opening any form. */
+export async function readNavigation(page: Page): Promise<{ urls: string[]; tabs: TestLocator[] }> {
+  const base = page.url();
+  const raw = (await page.evaluate(DISCOVER_LINKS)) as NavigationElement[];
+  const urls = new Set<string>();
+  const tabs: TestLocator[] = [];
+  for (const item of raw) {
+    if ((!item.nav && item.role !== "tab") || item.submit || item.download ||
+        isLogout(item.href, item.name) || isForbiddenName(item.name) || OPEN_FORM.test(item.name)) continue;
+    if (linkKind(base, item.href) === "route" || /^#!?\//.test(item.href)) {
+      const url = new URL(item.href, base);
+      const routeHash = !url.hash || /^#!?\/[^#?]*$/.test(url.hash);
+      if (!url.search && routeHash && !url.username && !url.password && !isDownloadPath(url.href)) urls.add(url.href);
+    } else if ((!item.href || item.href === "#") && item.name && item.name.length <= 48) {
+      const role = item.role ?? "link";
+      if (["link", "tab", "menuitem", "button"].includes(role)) {
+        tabs.push(item.testId ? { testId: item.testId } : { role, name: item.name });
+      }
+    }
+  }
+  // Apply the visit budget after scope filtering and deduplication. Truncating here
+  // hides later menu entries from both the pending queue and the coverage report.
+  return { urls: [...urls], tabs };
+}
+
+async function discoverLinks(page: Page): Promise<{ routes: string[]; spa: SpaTarget[] }> {
+  const base = page.url();
+  const raw = (await page.evaluate(DISCOVER_LINKS)) as NavigationElement[];
   const roleButtons = raw.filter(
     (link) => link.role === "button" && !link.nav && !link.href.trim(),
   );
@@ -936,6 +965,7 @@ const DISCOVER_LINKS = `(() => {
     const role = el.getAttribute("role") || (el.tagName.toLowerCase() === "button" ? "button" : undefined);
     const inNav = Boolean(el.closest("nav, [role='navigation'], aside, [role='complementary'], [class*='sidebar'], [class*='sider']"));
     const item = { href: href, name: name, download: el.hasAttribute("download"), x: Math.round(rect.x), width: Math.round(rect.width), nav: inNav };
+    if (el.form && (el.type === "submit" || el.type === "image")) item.submit = true;
     if (testId) item.testId = testId;
     if (role) item.role = role;
     out.push(item);

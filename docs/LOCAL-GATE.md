@@ -12,9 +12,9 @@ pnpm verify
 |------|------|
 | typecheck | 全 workspace `build` + `typecheck` |
 | validate IR | `examples/demo-webapp/tests`、`examples/pilot-admin/tests`、`examples/negative-probes` 下 JSON |
-| unit tests | `test-ir`、`planner`、`assertions`、`evidence`、`fixtures`、`recorder-web`、`runner-web`、`test-management` |
-| smoke:demo | 4 条 demo 用例 CLI 回放（**需** demo 应用在 `http://127.0.0.1:4173`） |
-| negative-probes | 4 个 Provider 负向探针 |
+| unit tests | 自主测试 CLI、`test-ir`、`planner`、`detect`、`assertions`、`evidence`、`fixtures`、`mechanisms`、`recorder-web`、`runner-web`、`test-management`、`demo-webapp` |
+| smoke:demo | 8 条 demo 用例 CLI 回放（**需** demo 应用在 `http://127.0.0.1:4173`） |
+| negative-probes | 5 个 Provider 负向探针 |
 
 ## 前置条件
 
@@ -23,6 +23,10 @@ pnpm verify
 3. 跑 `pnpm verify` 前启动 demo，或另开终端：`pnpm --filter @testpilot/demo-webapp start`
 
 `runner-web` 里的 `ticket-p1.test.ts` 同样依赖 `:4173`；若 demo 未起，单元测试阶段会失败。
+
+Windows 下可以用 `.\scripts\local.ps1` 代替上面及下文的 `pnpm`，例如 `.\scripts\local.ps1 verify`。安装、启动、验证时使用同一入口，临时文件、Corepack、pnpm 存储和浏览器会放在仓库内的 `tmp/`、`.cache/`、`.playwright/`。退出时恢复原环境变量。
+
+门禁中的[自主测试](AUTOPILOT.md)用临时目录、本地 HTTP 页面和模拟模型服务验证。浏览器会实际回放两轮以上，核对页面变化、证据、写入拦截和失败重现。无需配置真实站点、账号或模型。
 
 ## 证据清理（V0.4）
 

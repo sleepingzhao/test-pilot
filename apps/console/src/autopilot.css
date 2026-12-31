@@ -1,0 +1,123 @@
+.autopilot {
+  max-width: 1080px;
+}
+
+.ap-panel {
+  padding: clamp(20px, 3vw, 36px);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  overflow-wrap: anywhere;
+  margin-bottom: 20px;
+  min-width: 0;
+}
+
+.ap-setup {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(280px, 1fr);
+  gap: clamp(24px, 4vw, 60px);
+}
+
+.ap-setup-main, .ap-scope, .ap-mode, .ap-row > div { min-width: 0; }
+
+.ap-scope {
+  display: flex;
+  flex-flow: column;
+  padding-left: clamp(24px, 4vw, 60px);
+  border-left: 1px solid var(--line);
+}
+
+.ap-kicker, .ap-panel small, .ap-panel .ap-foot, .ap-note {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.ap-scope b { font-weight: 600; margin-top: 3px; }
+.ap-scope dl { margin: 16px 0 8px; }
+.ap-scope dl div { display: flex; justify-content: space-between; margin-bottom: 7px; }
+.ap-scope dt { color: var(--muted-strong); font-size: 14px; }
+.ap-scope dd { margin: 0; font-weight: 650; font-variant-numeric: tabular-nums; }
+.ap-note { margin: 0 0 6px; }
+.ap-scope .btn-primary { margin-top: 14px; }
+.ap-mode { padding: 0; margin: 24px 0 16px; border: 0; }
+.ap-mode legend { padding: 0; font-size: 13px; font-weight: 600; color: var(--muted-strong); }
+.ap-mode > div {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin-top: 8px;
+  background: var(--surface-subtle);
+  border-radius: var(--radius-sm);
+  padding: 4px;
+}
+
+.ap-mode label { position: relative; cursor: pointer; }
+.ap-mode input { position: absolute; opacity: 0; }
+.ap-mode span {
+  display: block;
+  text-align: center;
+  padding: 9px 2px;
+  border-radius: 9px;
+  font-size: 14px;
+  font-weight: 550;
+  color: var(--muted-strong);
+}
+.ap-mode input:focus-visible + span { outline: 2px solid var(--blue); }
+.ap-mode input:checked + span {
+  background: var(--surface);
+  color: var(--blue);
+  box-shadow: 0 1px 4px #15243b1c;
+  font-weight: 650;
+}
+.ap-mode p, .ap-toggle { color: var(--muted-strong); font-size: 14px; margin: 13px 0 0; }
+.ap-toggle { display: flex; align-items: flex-start; gap: 9px; }
+.ap-toggle input { flex-shrink: 0; margin: 3px 0 0; width: 16px; height: 16px; accent-color: var(--blue); }
+.ap-report progress { width: 100%; height: 7px; accent-color: var(--blue); margin-top: 16px; }
+.ap-heading, .ap-alert, .ap-row, .ap-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.ap-heading, .ap-alert, .ap-row { justify-content: space-between; }
+.ap-alert { padding: 14px 18px; background: var(--red-soft); border-radius: var(--radius-sm); }
+.ap-state { font-size: 23px; font-weight: 680; margin: 3px 0 0; }
+.ap-state.passed { color: var(--green); }
+.ap-state.review, .ap-warn { color: var(--amber); }
+.ap-state.failed, .ap-error { color: var(--red); }
+.ap-state.running { color: var(--blue); }
+.ap-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+  margin-top: 20px;
+  padding: 20px;
+  background: var(--bg);
+  border-radius: var(--radius-sm);
+}
+
+.ap-metrics span { font-size: 14px; color: var(--muted-strong); }
+.ap-metrics strong { display: block; font-size: 25px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.ap-foot { margin: 14px 0 0; }
+.ap-routes { margin-top: 14px; font-size: 14px; }
+.ap-routes summary { cursor: pointer; color: var(--blue); }
+.ap-group { margin-top: 24px; }
+.ap-group h4 { font-size: 17px; margin: 0 0 12px; }
+.ap-row { padding: 14px 0; border-top: 1px solid var(--line); font-size: 14px; }
+.ap-row:last-child { padding-bottom: 0; }
+.ap-row > div:first-child { flex: 1 1 300px; }
+.ap-row p { margin: 4px 0 0; font-size: 13px; }
+.ap-row p:not(.ap-error, .ap-warn) { color: var(--muted-strong); }
+.ap-row .btn-small { white-space: nowrap; }
+
+@media (max-width: 760px) {
+  .ap-setup { grid-template-columns: minmax(0, 1fr); gap: 20px; }
+  .ap-scope { padding: 16px 0 0; border-top: 1px solid var(--line); border-left: 0; }
+  .ap-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 15px; }
+  .ap-mode span, .ap-metrics span { font-size: 13px; }
+  .ap-metrics strong { font-size: 21px; }
+}
+
+@media (max-width: 380px) {
+  .ap-panel { padding: 16px; }
+  .ap-mode span { font-size: 12px; }
+  .ap-metrics { padding: 12px; gap: 10px; }
+  .ap-metrics small { font-size: 12px; }
+  .shell .side-nav { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .shell .side-nav button { flex-direction: row; }
+}

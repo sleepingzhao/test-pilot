@@ -46,7 +46,7 @@ export function resolveValueRefEnvKey(valueRef: string): string {
 
 export function resolveValueRefs(ir: TestIR, env: RunEnvironment): Record<string, string> {
   const map: Record<string, string> = { ...(env.fixtureValues ?? {}) };
-  for (const step of ir.steps) {
+  for (const step of [...ir.steps, ...(ir.teardownSteps ?? []), ...(ir.actors ?? []).flatMap(actor => actor.loginSteps ?? [])]) {
     if (!step.valueRef) continue;
     if (map[step.valueRef] !== undefined) continue;
     const envKey = resolveValueRefEnvKey(step.valueRef);

@@ -188,12 +188,24 @@ code {
 }
 
 .nav-icon-tests::before,
+.nav-icon-autopilot::before,
 .nav-icon-create::before,
 .nav-icon-detect::before,
 .nav-icon-history::before {
   inset: 1px;
   border: 1.5px solid currentColor;
   border-radius: 4px;
+}
+
+.nav-icon-autopilot::before {
+  border-radius: 50%;
+}
+
+.nav-icon-autopilot::after {
+  top: 5px;
+  left: 7px;
+  border: 4px solid transparent;
+  border-left: 6px solid currentColor;
 }
 
 .nav-icon-tests::after {
@@ -2301,7 +2313,7 @@ a.link-quiet:hover {
 
   .side-nav {
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-template-columns: repeat(6, minmax(0, 1fr));
     gap: 3px;
   }
 

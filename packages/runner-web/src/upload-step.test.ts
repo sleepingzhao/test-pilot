@@ -65,10 +65,17 @@ test("upload step sets a fixture file and refuses paths that would read outside 
   await writeFile(secret, SENTINEL);
   await writeFile(join(fixtureDir, "sample.txt"), "hello-upload");
   await mkdir(join(fixtureDir, "subdir"));
-  const made = spawnSync("mkfifo", [fifo]);
-  assert.equal(made.status, 0, made.stderr?.toString());
-  await symlink(secret, join(fixtureDir, "escape.txt"));
-  await symlink(fifo, join(fixtureDir, "escape-fifo.txt"));
+  const windows = process.platform === "win32";
+  if (windows) {
+    // Exercise the equivalent outside-file resolution via an NTFS junction.
+    await writeFile(fifo, SENTINEL);
+    await symlink(parent, join(fixtureDir, "outside"), "junction");
+  } else {
+    const made = spawnSync("mkfifo", [fifo]);
+    assert.equal(made.status, 0, made.stderr?.toString());
+    await symlink(secret, join(fixtureDir, "escape.txt"));
+    await symlink(fifo, join(fixtureDir, "escape-fifo.txt"));
+  }
 
   const server = createServer((_req, res) => {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
@@ -124,8 +131,8 @@ test("upload step sets a fixture file and refuses paths that would read outside 
     await rejected("fixture.dir", "subdir", /not a directory/);
     await rejected("fixture.up", "../secret.txt", /must not contain \.\./);
     await rejected("fixture.abs", secret, /escapes fixture directory/);
-    await rejected("fixture.link", "escape.txt", /escapes fixture directory/);
-    await rejected("fixture.fifo", "escape-fifo.txt", /escapes fixture directory/);
+    await rejected("fixture.link", windows ? "outside/secret.txt" : "escape.txt", /escapes fixture directory/);
+    await rejected("fixture.fifo", windows ? "outside/blocked.fifo" : "escape-fifo.txt", /escapes fixture directory/);
 
     const embedded = await runTestIR(uploadIr(baseUrl, "fixture.sampletxt", { value: secret }), {
       env: { baseUrl, fixtureDir },

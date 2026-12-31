@@ -109,8 +109,10 @@ export interface TestPolicy {
   retry?: { attempts?: number; on?: string[] };
   dataIsolation?: "shared" | "per-run";
   cleanup?: "none" | "on-success" | "always";
-  /** When false/absent, real-environment runs block mutating HTTP, uploads, and WS sends. */
+  /** Opt out of the environment's optional read-only guard. */
   allowMutation?: boolean;
+  /** Always guard test steps, even when this IR is run from the standalone CLI. */
+  readOnlyNetwork?: true;
 }
 
 export interface TestIR {

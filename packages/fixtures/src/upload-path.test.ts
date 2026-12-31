@@ -76,15 +76,23 @@ test("missing valueRef fails before the fixture directory is touched", async () 
 test("directory, outside path, and symlink escape fail without reading the file", async () => {
   const { parent, fixtureDir, secret, env } = await layout();
   const fifo = join(parent, "blocked.fifo");
-  const made = spawnSync("mkfifo", [fifo]);
-  assert.equal(made.status, 0, made.stderr?.toString());
-  await symlink(fifo, join(fixtureDir, "escape-fifo.txt"));
-  await symlink(secret, join(fixtureDir, "escape.txt"));
-  await symlink(join(fixtureDir, "sample.txt"), join(fixtureDir, "alias.txt"));
-  // A symlinked intermediate directory is the easy-to-miss escape: the final
-  // component is a regular file, but its real path is outside the fixture dir.
-  await symlink(parent, join(fixtureDir, "outside-dir"));
   try {
+    // Windows has no POSIX FIFO, and file symlinks require special privileges.
+    // Use NTFS junctions for both the escape and the valid in-tree alias.
+    const windows = process.platform === "win32";
+    if (windows) {
+      await writeFile(fifo, SENTINEL);
+      await symlink(parent, join(fixtureDir, "outside-dir"), "junction");
+      await symlink(fixtureDir, join(fixtureDir, "alias"), "junction");
+      await symlink(parent, join(fixtureDir, "escape.txt"), "junction");
+    } else {
+      const made = spawnSync("mkfifo", [fifo]);
+      assert.equal(made.status, 0, made.stderr?.toString());
+      await symlink(fifo, join(fixtureDir, "escape-fifo.txt"));
+      await symlink(secret, join(fixtureDir, "escape.txt"));
+      await symlink(join(fixtureDir, "sample.txt"), join(fixtureDir, "alias.txt"));
+      await symlink(parent, join(fixtureDir, "outside-dir"));
+    }
     assert.throws(
       () => resolveUploadFixturePath("fixture.dir", { "fixture.dir": "subdir" }, env),
       /upload path must be a file, not a directory/,
@@ -115,7 +123,7 @@ test("directory, outside path, and symlink escape fail without reading the file"
       /upload path escapes fixture directory/,
     );
     assert.throws(
-      () => resolveUploadFixturePath("fixture.fifo", { "fixture.fifo": "escape-fifo.txt" }, env),
+      () => resolveUploadFixturePath("fixture.fifo", { "fixture.fifo": windows ? "outside-dir/blocked.fifo" : "escape-fifo.txt" }, env),
       /upload path escapes fixture directory/,
     );
     assert.throws(
@@ -129,7 +137,7 @@ test("directory, outside path, and symlink escape fail without reading the file"
       /upload fixture file is missing: fixture.gone/,
     );
 
-    const alias = resolveUploadFixturePath("fixture.alias", { "fixture.alias": "alias.txt" }, env);
+    const alias = resolveUploadFixturePath("fixture.alias", { "fixture.alias": windows ? "alias/sample.txt" : "alias.txt" }, env);
     assert.equal(alias, realpathSync(join(fixtureDir, "sample.txt")));
   } finally {
     await rm(parent, { recursive: true, force: true });

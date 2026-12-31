@@ -23,6 +23,7 @@ import { RequirementFlowView } from "./RequirementFlowView";
 import { ApiTestView } from "./ApiTestView";
 import { ApiTestEditPanel } from "./ApiTestEditPanel";
 import { SystemProfileView } from "./SystemProfileView";
+import { AutopilotView } from "./AutopilotView";
 import { RegressionBaselinePanel } from "./RegressionBaselinePanel";
 import { RunDetailView } from "./RunDetailView";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -41,9 +42,10 @@ type IrAssertion = {
   oracle?: string;
 };
 
-type View = "home" | "tests" | "create" | "detect" | "history" | "run" | "batch";
+type View = "home" | "autopilot" | "tests" | "create" | "detect" | "history" | "run" | "batch";
 const navigation = [
   { id: "home", label: "开始" },
+  { id: "autopilot", label: "自主测试" },
   { id: "tests", label: "用例" },
   { id: "create", label: "创建" },
   { id: "detect", label: "系统画像" },
@@ -77,7 +79,7 @@ function targetsRealEnvironment(t: StoredTest, realOrigin: string | null): boole
 }
 
 function showRealEnvPolicyHint(t: StoredTest, realOrigin: string | null): boolean {
-  return targetsRealEnvironment(t, realOrigin) || t.ir?.policy?.allowMutation !== undefined;
+  return targetsRealEnvironment(t, realOrigin) || t.ir?.policy?.allowMutation !== undefined || t.ir.policy?.readOnlyNetwork === true;
 }
 
 function testEnvKey(t: StoredTest, demoOrigin: string | null, pilotOrigin: string | null): TestEnvKey {
@@ -229,7 +231,8 @@ export function App() {
   } | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [selectedBatchId, setSelectedBatchId] = useState<string | null>(null);
-  const [runBackView, setRunBackView] = useState<"history" | "batch">("history");
+  const [runBackView, setRunBackView] = useState<"history" | "batch" | "autopilot">("history");
+  const [batchBackView, setBatchBackView] = useState<"history" | "autopilot">("history");
   const [diagnoseRun, setDiagnoseRun] = useState<StoredRun | null>(null);
   const [diagnoseDetail, setDiagnoseDetail] = useState<{
     failureKind: string | null;
@@ -291,17 +294,20 @@ export function App() {
 
   const closeRunDetail = () => {
     setSelectedRunId(null);
-    setView(runBackView === "batch" && selectedBatchId ? "batch" : "history");
+    setView(runBackView === "batch" && !selectedBatchId ? "history" : runBackView);
   };
 
   const openBatch = (batchId: string) => {
+    if (view !== "run" || runBackView !== "batch") {
+      setBatchBackView(view === "autopilot" || (view === "run" && runBackView === "autopilot") ? "autopilot" : "history");
+    }
     setSelectedBatchId(batchId);
     setView("batch");
   };
 
   const closeBatch = () => {
     setSelectedBatchId(null);
-    setView("history");
+    setView(batchBackView);
   };
 
   const notify = (message: string, kind: "info" | "success" | "error" = "info") => {
@@ -1228,9 +1234,9 @@ export function App() {
     });
   }
   if (demoOk === false) statusItems.push({ key: "demo", text: "练习应用未启动（:4173）", tone: "bad" });
-  if (pilotOk === false) statusItems.push({ key: "pilot", text: "试点环境不可达", tone: "bad" });
+  if (pilotUrl && pilotOk === false) statusItems.push({ key: "pilot", text: "试点环境不可达", tone: "bad" });
   if (realUrl && realOk === false) statusItems.push({ key: "real", text: "真实环境不可达", tone: "bad" });
-  if (pilotSecrets === false) statusItems.push({ key: "secrets", text: "试点凭据未配置", tone: "warn" });
+  if (pilotUrl && pilotSecrets === false) statusItems.push({ key: "secrets", text: "试点凭据未配置", tone: "warn" });
   if (llmInfo && !llmInfo.enabled) {
     statusItems.push({
       key: "llm",
@@ -1348,12 +1354,15 @@ export function App() {
             <div className="hero-intro">
               <div className="hero-copy">
                 <h1>回归工作台</h1>
-                <p className="hero-lede">审阅用例和断言，运行已批准的回归，按结果查看运行证据。</p>
+                <p className="hero-lede">回放已批准的流程，为变化的页面补测，按结果查看证据。</p>
                 <div className="hero-actions">
+                  <button type="button" className="btn btn-primary" onClick={() => setView("autopilot")}>
+                    自主测试
+                  </button>
                   {draftCount > 0 ? (
                     <button
                       type="button"
-                      className="btn btn-primary"
+                      className="btn btn-secondary"
                       onClick={() => {
                         setTestFilter("draft");
                         setView("tests");
@@ -1364,7 +1373,7 @@ export function App() {
                   ) : (
                     <button
                       type="button"
-                      className="btn btn-primary"
+                      className="btn btn-secondary"
                       disabled={loading || (demoOk === false && pilotOk === false)}
                       onClick={() => void runBatch()}
                     >
@@ -1647,6 +1656,7 @@ export function App() {
                 onRefresh={refresh}
                 onOpenRun={(runId) => {
                   setSelectedRunId(runId);
+                  setRunBackView("history");
                   setView("run");
                 }}
                 onOpenReview={(testId) => {
@@ -1661,6 +1671,7 @@ export function App() {
                 onRefresh={refresh}
                 onOpenRun={(runId) => {
                   setSelectedRunId(runId);
+                  setRunBackView("history");
                   setView("run");
                 }}
                 onOpenReview={(testId) => {
@@ -1851,6 +1862,12 @@ export function App() {
           </section>
         )}
 
+        {view === "autopilot" && (
+          <AutopilotView tests={tests} onRefresh={refresh}
+            onReview={id => void openReviewById(id)} onBatch={openBatch}
+            onRun={id => { setSelectedRunId(id); setRunBackView("autopilot"); setView("run"); }}
+          />
+        )}
         {view === "detect" && (
           <SystemProfileView
             tests={tests}
@@ -1967,10 +1984,12 @@ export function App() {
               </p>
               {showRealEnvPolicyHint(editTest, originOf(realUrl)) ? (
                 <p className="hint-inline sheet-review-meta">
-                  {editTest.ir.policy?.allowMutation === true ? (
+                  {editTest.ir.policy?.readOnlyNetwork === true ? (
+                    <span className="badge subtle">只读回放，登录后阻止写请求、上传与 WS 发送</span>
+                  ) : editTest.ir.policy?.allowMutation === true ? (
                     <span className="badge warn">已允许生产写操作（高风险）</span>
                   ) : (
-                    <span className="badge subtle">真实环境只读（写请求/上传/WS 发送会被阻止）</span>
+                    <span className="badge subtle">按环境配置执行，请确认账号权限和只读策略</span>
                   )}
                 </p>
               ) : null}

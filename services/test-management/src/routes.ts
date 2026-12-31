@@ -5,7 +5,7 @@ import { createReadStream, existsSync } from "node:fs";
 import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { assertPlaywrightReady, combineActorRecordings, recordSession, type RecordedActor } from "@testpilot/recorder-web";
-import { runTestIR, type RunResult } from "@testpilot/runner-web";
+import { runTestIR, type RunOptions, type RunResult } from "@testpilot/runner-web";
 import { observeRecordList, snapshotPageContext } from "@testpilot/context-web";
 import { draftToPartialIR, planDraft, planFromIntake, suggestAssertionsForTest, filterForbiddenSuggestionTokens } from "@testpilot/planner";
 import {
@@ -48,9 +48,11 @@ import { resolveApprovalActor, approvalIdentityPublicInfo } from "./approval-ide
 import { appendAuditEvent, readAuditLog } from "./audit-log.js";
 import { buildRiskReport, enrichRiskReportWithLlm, readLatestRiskReport, saveRiskReport } from "./risk-report.js";
 import { buildExplorationSuggestions } from "./explore-suggestions.js";
+import { registerAutopilot } from "./autopilot.js";
+import { matchesLearnedScope } from "./autopilot-scope.js";
 import { sameResultScope, sameSearchInput, searchProof } from "./search-proof.js";
 import { businessCoverage } from "./route-coverage.js";
-import { planReadOnlyCases, type SnapshotElement } from "./read-only-suite.js";
+import { planReadOnlyCases, routesNeedingContent, type ReadOnlyCandidate, type SnapshotElement } from "./read-only-suite.js";
 import { openRealPage, redactRealCredentialHints } from "./real-login.js";
 import { buildFlakeMetricsReport, computeFlakeStats, normalizeRepeatCount } from "./flake-metrics.js";
 import {
@@ -161,6 +163,7 @@ type ReadOnlySuiteJob = {
   completed: number;
   results: Array<{
     testId: string;
+    runId?: string;
     title: string;
     status: "passed" | "failed" | "error" | "skipped";
     approved: boolean;
@@ -492,10 +495,15 @@ function runTimeoutMs(): number {
   return Math.min(600_000, Math.max(30_000, raw));
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
-    promise.then(
+function runWithDeadline(ir: StoredTest["ir"], options: RunOptions): Promise<RunResult> {
+  const ms = runTimeoutMs();
+  const controller = new AbortController();
+  return new Promise<RunResult>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error(`run ${ir.id} timed out after ${ms}ms`));
+    }, ms);
+    runTestIR(ir, { ...options, signal: controller.signal }).then(
       (value) => {
         clearTimeout(timer);
         resolve(value);
@@ -512,6 +520,7 @@ function runComparisonKey(ir: StoredTest["ir"], options: Parameters<typeof runTe
   return createHash("sha256").update(JSON.stringify({
     irHash: computeIRHash(ir),
     ...executionContext(ir, options),
+    identity: options.realTarget || ir.baseUrlRef === "pilot-admin" ? searchTrialEnvironmentKey(ir, options) : undefined,
   })).digest("hex");
 }
 
@@ -523,6 +532,8 @@ async function runSingleTest(
   artifactsRoot: string,
   dataRoot: string,
   batch?: { batchId: string; batchStartedAt: string },
+  observePage?: RunOptions["observePage"],
+  browser?: RunOptions["browser"],
 ): Promise<StoredRun | null> {
   const runId = `run_${Date.now().toString(36)}_${randomUUID().slice(0, 8)}`;
   const startedAt = new Date().toISOString();
@@ -534,12 +545,10 @@ async function runSingleTest(
     const v = validateTestIR(test.ir);
     if (!v.ok) throw new Error(`IR 校验失败: ${v.issues.map((i) => i.message).join("; ")}`);
     const options = runOptionsFor(baseUrl, runId, artifactsDir, v.value);
+    options.observePage = observePage;
+    options.browser = browser;
     if (test.approvalStatus === "approved") comparisonKey = runComparisonKey(v.value, options);
-    const result = await withTimeout(
-      runTestIR(v.value, options),
-      runTimeoutMs(),
-      `run ${test.id}`,
-    );
+    const result = await runWithDeadline(v.value, options);
     const artifacts = await ensureNetworkArtifact(result.artifacts);
     const stored: StoredRun = {
       ...result,
@@ -591,6 +600,9 @@ async function executeRuns(
   artifactsRoot: string,
   dataRoot: string,
   job?: RunBatchJob,
+  observe?: (test: StoredTest) => RunOptions["observePage"],
+  progress?: (run: StoredRun) => void,
+  browser?: RunOptions["browser"],
 ): Promise<StoredRun[]> {
   const parallel = job?.maxParallel ?? 1;
   const batchCtx =
@@ -601,10 +613,13 @@ async function executeRuns(
   const outcomes = await mapWithConcurrency(tests, parallel, async (test) => {
     const execute = async () => {
       if (job) job.currentTitle = test.title;
-      const stored = await runSingleTest(store, test, baseUrl, projectId, artifactsRoot, dataRoot, batchCtx);
+      const stored = await runSingleTest(store, test, baseUrl, projectId, artifactsRoot, dataRoot, batchCtx, observe?.(test), browser);
       if (job) {
         job.completed += 1;
-        if (stored) job.runs = [...job.runs, stored];
+        if (stored) {
+          job.runs.push(stored);
+          progress?.(stored);
+        }
       }
       return stored;
     };
@@ -668,16 +683,18 @@ async function executeSingleIrRun(
   projectId: string,
   artifactsRoot: string,
   dataRoot: string,
+  browser?: RunOptions["browser"],
+  trialGroupId?: string,
 ): Promise<StoredRun> {
   const v = validateTestIR(ir);
   if (!v.ok) {
     throw new Error(`IR 校验失败: ${v.issues.map((i) => i.message).join("; ")}`);
   }
   const runId = `run_${Date.now().toString(36)}_${randomUUID().slice(0, 8)}`;
-  const artifactsDir = sessionArtifactsRunsDir(artifactsRoot, sessionIdForRun(runId));
+  const artifactsDir = sessionArtifactsRunsDir(artifactsRoot, sessionIdForRun(trialGroupId ?? runId));
   const options = runOptionsFor(baseUrl, runId, artifactsDir, v.value);
   const trialEnvironmentKey = searchTrialEnvironmentKey(v.value, options);
-  const result = await runTestIR(v.value, options);
+  const result = await runWithDeadline(v.value, { ...options, browser });
   const artifacts = await ensureNetworkArtifact(result.artifacts);
   const stored = reclassifyDraftAssertionFailures(
     {
@@ -686,6 +703,7 @@ async function executeSingleIrRun(
       projectId,
       testTitle: test.title,
       trial: true,
+      ...(trialGroupId ? { trialGroupId } : {}),
       trialIrHash: computeIRHash(v.value),
       trialEnvironmentKey,
     },
@@ -693,7 +711,8 @@ async function executeSingleIrRun(
   );
   await store.saveRun(stored);
   await appendRunMetrics(dataRoot, stored, { trial: true });
-  void autoPruneArtifacts({ artifactsRoot, dataRoot }).catch(() => undefined);
+  // The owning autonomous job prunes once after all trials have been saved.
+  if (!trialGroupId) void autoPruneArtifacts({ artifactsRoot, dataRoot }).catch(() => undefined);
   return stored;
 }
 
@@ -736,7 +755,7 @@ export function registerRoutes(app: FastifyInstance, store: FileStore, artifacts
       return pairNotes.mismatch;
     }
 
-    const latest = (await store.listRuns(Infinity)).find(run => run.trial && run.testId === pair.id && run.projectId === trial.projectId);
+    const latest = (await store.listRuns(Infinity, "trial")).find(run => run.trial && run.testId === pair.id && run.projectId === trial.projectId);
     if (latest?.status !== "passed" || latest.trialIrHash !== computeIRHash(pair.ir)) return pairNotes.retry;
     if (latest.trialEnvironmentKey !== trial.trialEnvironmentKey) return pairNotes.environment;
   }
@@ -759,7 +778,7 @@ export function registerRoutes(app: FastifyInstance, store: FileStore, artifacts
     return true;
   }
 
-  async function approveAutomatically(test: StoredTest, trial?: StoredRun): Promise<StoredTest> {
+  async function approveAutomatically(test: StoredTest, trial?: StoredRun, expected?: StoredTest): Promise<StoredTest> {
     const configHash = computeAssertionConfigHash(repoRoot);
     const approved: StoredTest = {
       ...stampTestMeta(test, { approving: true, assertionConfigHash: configHash }),
@@ -773,21 +792,19 @@ export function registerRoutes(app: FastifyInstance, store: FileStore, artifacts
         approved.searchTrialEnvironmentKey = trial.trialEnvironmentKey;
       }
     }
-    await store.saveTest(approved);
-    try {
-      await appendAuditEvent(dataRoot, {
-        at: new Date().toISOString(),
-        action: "test.approve",
-        testId: test.id,
-        title: test.title,
-        actor: AUTO_APPROVER_ID,
-        irHash: computeIRHash(test.ir),
-        assertionConfigHash: configHash,
-        auto: true,
-      });
-    } catch (err) {
-      app.log.error({ err, testId: test.id }, "auto-approval audit append failed");
-    }
+    const audit = () => appendAuditEvent(dataRoot, {
+      at: new Date().toISOString(),
+      action: "test.approve",
+      testId: test.id,
+      title: test.title,
+      actor: AUTO_APPROVER_ID,
+      irHash: computeIRHash(test.ir),
+      assertionConfigHash: configHash,
+      auto: true,
+    });
+    if (expected) {
+      if (!await store.saveTestIfCurrent(expected, approved, audit)) throw new Error("用例已变更，请重新试跑");
+    } else await store.saveTest(approved, audit);
     return approved;
   }
 
@@ -838,6 +855,7 @@ export function registerRoutes(app: FastifyInstance, store: FileStore, artifacts
     if (!existing) return reply.notFound("test not found");
     const updated = stampTestMeta({
       ...existing,
+      ...(existing.sourceChannel === "suite" ? { suiteEdited: true } : {}),
       title: body.title ?? existing.title,
       ir: body.ir ?? existing.ir,
       intentSummary: body.intentSummary ?? existing.intentSummary,
@@ -846,6 +864,7 @@ export function registerRoutes(app: FastifyInstance, store: FileStore, artifacts
     });
     const v = validateTestIR(updated.ir);
     if (!v.ok) return reply.code(400).send({ issues: v.issues });
+    if (updated.ir.id !== testId) return reply.code(400).send({ error: "ir.id 必须与 testId 一致" });
     const providerIssues = validateAssertionProviders(updated.ir);
     if (providerIssues.length) {
       return reply.code(400).send({ issues: providerIssues, error: "断言 Provider 校验失败" });
@@ -875,6 +894,9 @@ export function registerRoutes(app: FastifyInstance, store: FileStore, artifacts
     }
     const v = validateTestIR(body.ir);
     if (!v.ok) return reply.code(400).send({ issues: v.issues });
+    if (!matchesLearnedScope({ ...test, ir: v.value }, store.project())) {
+      return reply.code(409).send({ error: "该用例的学习环境或登录账号已变化，请在当前环境重新学习" });
+    }
     const providerIssues = validateAssertionProviders(body.ir);
     if (providerIssues.length) {
       return reply.code(400).send({ issues: providerIssues, error: "断言 Provider 校验失败" });
@@ -930,7 +952,7 @@ export function registerRoutes(app: FastifyInstance, store: FileStore, artifacts
         const approvalNote = await searchPairBlockReason(trialed, run);
         if (approvalNote) return { run, trial: true, approvalNote };
         if (await autoApproveEligible(trialed)) {
-          const approved = await approveAutomatically(trialed, run);
+          const approved = await approveAutomatically(trialed, run, test);
           return { run, trial: true, test: withWeakAssertions(approved) };
         }
       }
@@ -1085,6 +1107,9 @@ export function registerRoutes(app: FastifyInstance, store: FileStore, artifacts
     const test = await store.getTest(testId);
     if (!test) return reply.notFound("test not found");
     const body = (req.body ?? {}) as { irHash?: string; assertionConfigHash?: string };
+    if (!matchesLearnedScope(test, store.project())) {
+      return reply.code(409).send({ error: "该用例的学习环境或登录账号已变化，请在当前环境重新学习" });
+    }
     const currentHash = computeIRHash(test.ir);
     const currentConfigHash = computeAssertionConfigHash(repoRoot);
     if (!body.irHash) {
@@ -1154,13 +1179,12 @@ export function registerRoutes(app: FastifyInstance, store: FileStore, artifacts
     };
     if (test.sourceChannel === "suite" && test.ir.assertions.some(a => searchProof(test.ir.steps, a))) {
       const currentEnv = searchTrialEnvironmentKey(test.ir, runOptionsFor(store.project().defaultBaseUrl, "", "", test.ir));
-      const latest = (await store.listRuns(Infinity)).find(run => run.trial && run.testId === test.id && run.projectId === test.projectId);
+      const latest = (await store.listRuns(Infinity, "trial")).find(run => run.trial && run.testId === test.id && run.projectId === test.projectId);
       approved.searchTrialEnvironmentKey = latest?.status === "passed" && latest.trialIrHash === currentHash &&
         latest.trialEnvironmentKey === currentEnv && !await searchPairBlockReason(test, latest) ? currentEnv : undefined;
     }
-    await store.saveTest(approved);
     try {
-      await appendAuditEvent(dataRoot, {
+      const published = await store.saveTestIfCurrent(test, approved, () => appendAuditEvent(dataRoot, {
         at: new Date().toISOString(),
         action: "test.approve",
         testId,
@@ -1168,9 +1192,11 @@ export function registerRoutes(app: FastifyInstance, store: FileStore, artifacts
         actor: actorResult.actor,
         irHash: currentHash,
         assertionConfigHash: currentConfigHash,
-      });
+      }));
+      if (!published) return reply.code(409).send({ error: "用例内容已变化，请重新审阅后再批准" });
     } catch (err) {
-      req.log.error({ err, testId }, "approval audit append failed");
+      req.log.error({ err, testId }, "approval publication failed");
+      return reply.code(500).send({ error: "批准未完成，请检查用例和审计记录的存储状态" });
     }
     return withWeakAssertions(approved);
   });
@@ -1698,6 +1724,76 @@ export function registerRoutes(app: FastifyInstance, store: FileStore, artifacts
     return businessCoverage(record.profile, await store.listTests(), record.target);
   });
 
+  async function trialSuiteCase(
+    candidate: ReadOnlyCandidate,
+    learnedScope?: string,
+    retryUnchanged = false,
+    browser?: RunOptions["browser"],
+    trialGroupId?: string,
+  ): Promise<ReadOnlySuiteJob["results"][number]> {
+    const { testId, title } = candidate;
+    const result = { testId, title, approved: false };
+    const project = store.project();
+    const existing = await store.getTest(testId);
+    if (existing?.approvalStatus === "approved") {
+      return { ...result, approved: true, status: "skipped", message: "已批准，保留原版本" };
+    }
+    const blocked = existing?.plannerNotes?.some(note => note.startsWith(SUITE_READONLY_SKIP));
+    if (existing && (!retryUnchanged || existing.suiteEdited || (blocked && !learnedScope) ||
+        existing.sourceChannel !== "suite" || existing.learnedScope !== learnedScope ||
+        existing.title !== title || computeIRHash(existing.ir) !== computeIRHash(candidate.ir))) {
+      return { ...result, status: "skipped", message: blocked ? "只读模式无法验证，保留草稿" : "已有草稿，保留审阅内容" };
+    }
+    const validated = validateTestIR(candidate.ir);
+    if (!validated.ok || validateSemantics(validated.value).length || validateAssertionProviders(validated.value).length) {
+      return { ...result, status: "error", message: "生成的用例未通过 IR 或断言校验" };
+    }
+    const draft = existing ?? stampTestMeta({
+      id: testId, projectId: project.id, title, ir: validated.value,
+      approvalStatus: "draft", sourceChannel: "suite", learnedScope,
+      plannerNotes: candidate.notes, updatedAt: new Date().toISOString(),
+    });
+    if (!existing && !await store.createTest(draft)) {
+      return { ...result, status: "skipped", message: "已有用例，保留原版本" };
+    }
+    try {
+      // The first verdict and the original assertions stand. Never remove a failed
+      // element check and rerun the same candidate as a URL-only smoke.
+      const trial = await executeSingleIrRun(
+        store, draft, validated.value, project.defaultBaseUrl, project.id, artifactsRoot, dataRoot, browser, trialGroupId,
+      );
+      const outcome = { ...result, status: trial.status, runId: trial.runId };
+      const reason = trial.status === "passed" ? await searchPairBlockReason(draft, trial) : undefined;
+      const current = await store.getTest(testId);
+      if (!current || current.updatedAt !== draft.updatedAt || current.approvalStatus !== "draft" ||
+          computeIRHash(current.ir) !== trial.trialIrHash) {
+        return { ...outcome, message: "试跑期间用例已变更，保留当前版本" };
+      }
+      if (trial.status !== "passed" || reason) {
+        const note = (trial.readOnlyBlockedRequests ?? 0) > 0
+          ? `${SUITE_READONLY_SKIP} 只读策略拦截了页面请求，请检查查询是否依赖写方法` : reason;
+        if (note && !current.plannerNotes?.includes(note)) {
+          await store.saveTestIfCurrent(current, stampTestMeta({ ...current, plannerNotes: [...(current.plannerNotes ?? []), note] }));
+        }
+        return { ...outcome, message: note ?? trial.metrics.failureKind ?? "试跑失败，请查看证据" };
+      }
+      if (!autoApproveEnabled()) return { ...outcome, message: "试跑通过，等待审阅" };
+      if (!await autoApproveEligible(current)) return { ...outcome, message: "未满足自动批准条件，请审阅" };
+      const env = searchTrialEnvironmentKey(current.ir, runOptionsFor(project.defaultBaseUrl, "", "", current.ir));
+      if (env !== trial.trialEnvironmentKey || !matchesLearnedScope(current, project)) {
+        return { ...outcome, message: "执行环境或断言配置已变更，请重新试跑" };
+      }
+      try {
+        await approveAutomatically(current, trial, current);
+        return { ...outcome, approved: true };
+      } catch {
+        return { ...outcome, message: "自动批准未完成，请核对用例版本和审计记录" };
+      }
+    } catch {
+      return { ...result, status: "error", message: "试跑未完成，请检查运行环境和用例" };
+    }
+  }
+
   app.post("/api/detect/:detectionId/read-only-suite", async (req, reply) => {
     const { detectionId } = req.params as { detectionId: string };
     if (!isSafeRunId(detectionId)) return reply.notFound("detection not found");
@@ -1711,17 +1807,7 @@ export function registerRoutes(app: FastifyInstance, store: FileStore, artifacts
     }
     const body = (req.body ?? {}) as { limit?: number };
     const tests = await store.listTests();
-    const topLevelSearchRoutes = new Set(record.profile.surfaces.filter(surface =>
-      surface.recordList && surface.hasSearchInput,
-    ).map(surface => surface.route));
-    const contentRoutes = [
-      ...new Set([
-        ...topLevelSearchRoutes,
-        ...(record.profile.frameSurfaces ?? []).map(frame => frame.route),
-      ]),
-    ]
-      .filter((route) => route !== "/")
-      .slice(0, 12);
+    const { topLevel: topLevelSearchRoutes, routes: contentRoutes } = routesNeedingContent(record.profile, tests);
     let candidates;
     if (contentRoutes.length) {
       const explored = await exploreContentRoutes(
@@ -1761,141 +1847,19 @@ export function registerRoutes(app: FastifyInstance, store: FileStore, artifacts
       startedAt: new Date().toISOString(),
     };
     readOnlySuiteJobs.set(jobId, job);
-    const project = store.project();
-
     void (async () => {
       try {
         for (const candidate of candidates) {
-          const existing = await store.getTest(candidate.testId);
-          const readOnlyBlocked = (existing?.plannerNotes ?? []).some((note) =>
-            note.startsWith(SUITE_READONLY_SKIP),
-          );
-          if (existing?.approvalStatus === "approved" || readOnlyBlocked) {
-            const approved = existing?.approvalStatus === "approved";
-            job.results.push({
-              testId: candidate.testId,
-              title: candidate.title,
-              status: approved ? "passed" : "skipped",
-              approved,
-              message: approved ? "已批准，跳过" : "只读模式下无法验证，跳过重试",
-            });
-            job.completed += 1;
-            if (approved) job.approvedIds.push(candidate.testId);
-            continue;
-          }
-          const validated = validateTestIR(candidate.ir);
-          if (!validated.ok) {
-            job.results.push({
-              testId: candidate.testId,
-              title: candidate.title,
-              status: "error",
-              approved: false,
-              message: `IR 校验失败: ${validated.issues.map((issue) => issue.message).join("; ")}`,
-            });
-            job.completed += 1;
-            continue;
-          }
-          const draft = stampTestMeta({
-            id: candidate.testId,
-            projectId: project.id,
-            title: candidate.title,
-            ir: validated.value,
-            approvalStatus: "draft",
-            sourceChannel: "suite",
-            plannerNotes: candidate.notes,
-            updatedAt: new Date().toISOString(),
-          });
-          await store.saveTest(draft);
-          let status: "passed" | "failed" | "error" = "error";
-          let message: string | undefined;
-          let approved = false;
-          try {
-            let activeDraft = draft;
-            let run = await executeSingleIrRun(
-              store,
-              activeDraft,
-              validated.value,
-              project.defaultBaseUrl,
-              project.id,
-              artifactsRoot,
-              dataRoot,
-            );
-            // Only legacy visibility-only content cases may fall back to routing; a semantic case
-            // (minCount / contains / notContains) that fails stays a draft so the gap stays visible.
-            const semantic = validated.value.assertions.some(
-              (assertion) => assertion.minCount || assertion.contains || assertion.notContains,
-            );
-            if (run.status !== "passed" && candidate.testId.includes("-content-") && !semantic) {
-              // Content-element assertions are best-effort; keep a routing smoke instead of a stuck draft.
-              const openStep = validated.value.steps.find((step) => step.action === "navigate");
-              const urlAssertions = validated.value.assertions.filter((assertion) => assertion.urlIncludes);
-              const fallbackIr = openStep && urlAssertions.length
-                ? validateTestIR({ ...validated.value, steps: [openStep], assertions: urlAssertions })
-                : undefined;
-              if (fallbackIr?.ok) {
-                activeDraft = stampTestMeta({
-                  ...draft,
-                  ir: fallbackIr.value,
-                  plannerNotes: [...(draft.plannerNotes ?? []), "内容元素断言未通过，已降级为 URL 路由断言"],
-                });
-                await store.saveTest(activeDraft);
-                run = await executeSingleIrRun(
-                  store,
-                  activeDraft,
-                  fallbackIr.value,
-                  project.defaultBaseUrl,
-                  project.id,
-                  artifactsRoot,
-                  dataRoot,
-                );
-                if (run.status === "passed") {
-                  message = "内容元素断言未通过，已降级为 URL 路由断言";
-                }
-              }
-            }
-            status = run.status === "passed" ? "passed" : "failed";
-            if (run.status !== "passed" && (run.readOnlyBlockedRequests ?? 0) > 0) {
-              // The page's own query needs a write request; read-only cannot verify it, so stop retrying.
-              activeDraft = stampTestMeta({
-                ...activeDraft,
-                plannerNotes: [
-                  ...(activeDraft.plannerNotes ?? []),
-                  `${SUITE_READONLY_SKIP} 只读模式阻止了页面的查询请求（应用以 POST 提交），该页面搜索无法在只读下验证`,
-                ],
-              });
-              await store.saveTest(activeDraft);
-            }
-            if (run.status !== "passed") {
-              const failedAssertion = run.assertions.find((assertion) => !assertion.passed);
-              message = run.artifacts.notes ?? failedAssertion?.message ?? run.metrics.failureKind;
-            }
-            if (run.status === "passed") {
-              const pairDraftReason = await searchPairBlockReason(activeDraft, run);
-              if (pairDraftReason) {
-                activeDraft = stampTestMeta({
-                  ...activeDraft,
-                  plannerNotes: [...(activeDraft.plannerNotes ?? []), pairDraftReason],
-                });
-                await store.saveTest(activeDraft);
-                message = pairDraftReason;
-              } else {
-                const saved = await saveDraftWithAutoApproval(activeDraft, { trialPassed: true, trial: run });
-                approved = saved.approvalStatus === "approved";
-                if (approved) job.approvedIds.push(candidate.testId);
-              }
-            }
-          } catch (err) {
-            status = "error";
-            message = err instanceof Error ? err.message : String(err);
-          }
-          job.results.push({ testId: candidate.testId, title: candidate.title, status, approved, message });
+          const result = await trialSuiteCase(candidate, undefined, true);
+          job.results.push(result);
           job.completed += 1;
+          if (result.approved) job.approvedIds.push(result.testId);
         }
         job.status = "completed";
-        job.completedAt = new Date().toISOString();
-      } catch (err) {
+      } catch {
         job.status = "failed";
-        job.error = err instanceof Error ? err.message : String(err);
+        job.error = "生成只读套件失败，请检查用例和本地存储";
+      } finally {
         job.completedAt = new Date().toISOString();
       }
     })();
@@ -2389,6 +2353,10 @@ export function registerRoutes(app: FastifyInstance, store: FileStore, artifacts
     };
     const repeatCount = normalizeRepeatCount(body.repeatCount);
     const project = store.project();
+    if (projectId !== project.id) return reply.notFound("project not found");
+    if (body.testIds !== undefined && (!Array.isArray(body.testIds) || !body.testIds.length)) {
+      return reply.code(400).send({ error: "testIds 需要至少一条明确的用例" });
+    }
     const baseUrl = body.baseUrl ?? project.defaultBaseUrl;
     if (body.testId && !isSafeTestId(body.testId)) {
       return reply.code(400).send({ error: "invalid testId" });
@@ -2420,6 +2388,9 @@ export function registerRoutes(app: FastifyInstance, store: FileStore, artifacts
       tests = (tests as StoredTest[]).filter((t) => t.approvalStatus === "approved");
     }
     const baseList = tests as StoredTest[];
+    if (baseList.some(test => !matchesLearnedScope(test, project))) {
+      return reply.code(409).send({ error: "有用例的学习环境或登录账号已变化，请按当前环境选择回归或重新学习" });
+    }
     if (baseList.length === 0) {
       return reply.code(400).send({ error: "没有可运行的用例（需已批准）" });
     }
@@ -2461,79 +2432,83 @@ export function registerRoutes(app: FastifyInstance, store: FileStore, artifacts
       return { runs: results, async: false, repeatCount };
     }
 
-    const jobId = `batch_${Date.now().toString(36)}_${randomUUID().slice(0, 8)}`;
-    const maxParallel = Math.min(list.length, maxParallelFromEnv());
+    const mode = body.testId || body.testIds?.length ? "selected" : body.includeDraft ? "include-draft" : "full";
+    const { job, record, done } = await startBatch(list, baseUrl, mode, repeatCount);
+    void done.catch(err => app.log.error({ err }, "batch persistence failed"));
+    return {
+      jobId: job.id, batchId: job.id, async: true, total: list.length,
+      repeatCount, batch: record, maxParallel: job.maxParallel,
+    };
+  });
+
+  /** Both manual and autonomous runs use the same batch history, baselines and evidence. */
+  async function startBatch(
+    list: StoredTest[],
+    baseUrl: string,
+    mode: StoredBatch["mode"],
+    repeatCount: number,
+    options?: {
+      browser?: RunOptions["browser"];
+      observe?: (test: StoredTest) => RunOptions["observePage"];
+      progress?: (run: StoredRun) => void;
+      serial?: boolean;
+    },
+  ) {
+    const id = `batch_${Date.now().toString(36)}_${randomUUID().slice(0, 8)}`;
+    const maxParallel = options?.serial ? 1 : Math.min(list.length, maxParallelFromEnv());
     const job: RunBatchJob = {
-      maxParallel,
-      id: jobId,
-      batchId: jobId,
-      status: "running",
-      total: list.length,
-      completed: 0,
-      runs: [],
-      startedAt: new Date().toISOString(),
+      maxParallel, id, batchId: id, status: "running", total: list.length,
+      completed: 0, runs: [], startedAt: new Date().toISOString(),
     };
-    batchJobs.set(jobId, job);
-
-    const batchRecord: StoredBatch = {
-      batchId: jobId,
-      startedAt: job.startedAt,
-      total: list.length,
-      passed: 0,
-      status: "running",
-      runIds: [],
-      mode: body.testId || body.testIds?.length ? "selected" : body.includeDraft ? "include-draft" : "full",
-      repeatCount,
-      maxParallel,
+    const record: StoredBatch = {
+      batchId: id, startedAt: job.startedAt, total: list.length, passed: 0,
+      status: "running", runIds: [], mode, repeatCount, maxParallel,
     };
-    await store.saveBatch(batchRecord);
-
-    void executeRuns(store, list, baseUrl, projectId, artifactsRoot, dataRoot, job)
-      .then(async (runs) => {
-        job.runs = runs;
-        const completedAt = new Date().toISOString();
-        const runIds = runs.map((r) => r.runId);
-        const artifactBytesTotal = await measureBatchArtifactBytes(artifactsRoot, runIds);
-        await store.saveBatch({
-          ...batchRecord,
-          completedAt,
-          passed: runs.filter((r) => r.status === "passed").length,
-          status: "completed",
-          runIds,
-          artifactBytesTotal,
-        });
-        job.completedAt = completedAt;
-        job.status = "completed";
-        await refreshRegressionBaselineReport(store, dataRoot).catch(err => app.log.error({ err }, "baseline report write failed"));
-        void autoPruneArtifacts({ artifactsRoot, dataRoot }).catch(() => undefined);
-      })
-      .catch(async (err) => {
-        job.status = "failed";
+    await store.saveBatch(record);
+    batchJobs.set(id, job);
+    if (batchJobs.size > 50) {
+      const oldest = [...batchJobs.values()].find(item => item.status !== "running");
+      if (oldest) batchJobs.delete(oldest.id);
+    }
+    const done = (async () => {
+      try {
+        job.runs = await executeRuns(store, list, baseUrl, store.project().id, artifactsRoot, dataRoot, job,
+          options?.observe, options?.progress, options?.browser);
+      } catch (err) {
         job.error = err instanceof Error ? err.message : String(err);
-        job.completedAt = new Date().toISOString();
-        const runIds = job.runs.map((r) => r.runId);
-        const artifactBytesTotal = await measureBatchArtifactBytes(artifactsRoot, runIds);
+      }
+      const completedAt = new Date().toISOString();
+      const runIds = job.runs.map(run => run.runId);
+      try {
         await store.saveBatch({
-          ...batchRecord,
-          completedAt: job.completedAt,
-          passed: job.runs.filter((r) => r.status === "passed").length,
-          status: "failed",
+          ...record,
+          completedAt,
+          passed: job.runs.filter(run => run.status === "passed").length,
+          status: job.error ? "failed" : "completed",
           runIds,
           error: job.error,
-          artifactBytesTotal,
+          artifactBytesTotal: await measureBatchArtifactBytes(artifactsRoot, runIds),
         });
-        await refreshRegressionBaselineReport(store, dataRoot);
-      });
+      } catch (err) {
+        job.error = "批次结果写入失败";
+        throw err;
+      } finally {
+        job.completedAt = completedAt;
+        job.status = job.error ? "failed" : "completed";
+      }
+      await refreshRegressionBaselineReport(store, dataRoot).catch(err => app.log.error({ err }, "baseline report write failed"));
+      void autoPruneArtifacts({ artifactsRoot, dataRoot }).catch(() => undefined);
+    })();
+    return { job, record, done };
+  }
 
-    return {
-      jobId,
-      batchId: jobId,
-      async: true,
-      total: list.length,
-      repeatCount,
-      batch: batchRecord,
-      maxParallel,
-    };
+  registerAutopilot(app, {
+    store, dataRoot,
+    prune: () => autoPruneArtifacts({ artifactsRoot, dataRoot }),
+    autoApprove: autoApproveEnabled,
+    configHash: () => computeAssertionConfigHash(repoRoot),
+    trial: trialSuiteCase,
+    replay: (tests, hooks) => startBatch(tests, store.project().defaultBaseUrl, "selected", 1, hooks),
   });
 
   app.get("/api/runs", async () => (await store.listRuns(100)).map(redactRunForApi));

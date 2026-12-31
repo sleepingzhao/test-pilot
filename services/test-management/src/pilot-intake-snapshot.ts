@@ -179,6 +179,54 @@ async function exploreVisibleForm(page: Page): Promise<FormHint | undefined> {
   };
 }
 
+/** Sign in on a caller-owned page. Discovery installs its network guard before opening any target. */
+export async function loginPilotPage(page: Page, pilotBase: string, loginPath = "/admin/login"): Promise<void> {
+  if (!pilotSecretsConfigured()) {
+    throw new Error("试点 intake 需要 TESTPILOT_ENV_ADMIN_PHONE 与 TESTPILOT_ENV_ADMIN_PASSWORD");
+  }
+  const phone = process.env.TESTPILOT_ENV_ADMIN_PHONE!.trim();
+  const password = process.env.TESTPILOT_ENV_ADMIN_PASSWORD!.trim();
+  const loginUrl = resolveLoginUrl(pilotBase, loginPath);
+  await page.goto(loginUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
+  await page
+    .waitForFunction("document.body && document.body.innerText.trim().length > 0", undefined, { timeout: 20_000 })
+    .catch(() => undefined);
+
+  const passwordTab = page.getByRole("tab", { name: /密码|password/i });
+  if (await passwordTab.isVisible().catch(() => false)) {
+    await passwordTab.click();
+  }
+
+  const phoneField = page
+    .getByLabel(/手机号|手机|phone/i)
+    .or(page.locator('input[type="tel"]'))
+    .first();
+  const passwordField = page
+    .getByPlaceholder(/密码|password/i)
+    .or(page.locator('input[type="password"]'))
+    .first();
+  const loginButton = page.getByRole("button", { name: /登录|sign ?in|login/i }).first();
+  if (!(await phoneField.isVisible().catch(() => false)) || !(await loginButton.isVisible().catch(() => false))) {
+    throw new Error(
+      `登录表单未找到（loginPath=${loginPath}）；请在 pilot-baseline.json 配置正确路径，或检查页面选择器`,
+    );
+  }
+  await phoneField.fill(phone);
+  await passwordField.fill(password);
+  await loginButton.click();
+  await page.waitForLoadState("domcontentloaded");
+  await page
+    .waitForURL((u) => !/\/login|\/signin|\/sign-in/i.test(u.pathname), { timeout: 20_000 })
+    .catch(() => undefined);
+  // The shell becomes usable before the route settles; jumping to /customer too
+  // early used to land on the tenant picker (/select) instead.
+  await page
+    .getByText("我的工单")
+    .first()
+    .waitFor({ state: "visible", timeout: 20_000 })
+    .catch(() => undefined);
+}
+
 /**
  * Log into pilot admin and land on the target page. The caller owns the browser
  * and must close it; detection reuses the same authenticated page.
@@ -190,58 +238,12 @@ export async function openPilotPage(
   targetUrl: string,
   opts?: { loginPath?: string },
 ): Promise<PilotPageHandle> {
-  if (!pilotSecretsConfigured()) {
-    throw new Error("试点 intake 需要 TESTPILOT_ENV_ADMIN_PHONE 与 TESTPILOT_ENV_ADMIN_PASSWORD");
-  }
-
   const baseNorm = normalizePilotBase(pilotBase);
   const targetPath = resolvePilotTargetPath(targetUrl, pilotBase);
-  const phone = process.env.TESTPILOT_ENV_ADMIN_PHONE!.trim();
-  const password = process.env.TESTPILOT_ENV_ADMIN_PASSWORD!.trim();
-  const loginPath = opts?.loginPath?.trim() || "/admin/login";
-  const loginUrl = resolveLoginUrl(baseNorm, loginPath);
-
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage();
-    await page.goto(loginUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
-    await page
-      .waitForFunction("document.body && document.body.innerText.trim().length > 0", { timeout: 20_000 })
-      .catch(() => undefined);
-
-    const passwordTab = page.getByRole("tab", { name: /密码|password/i });
-    if (await passwordTab.isVisible().catch(() => false)) {
-      await passwordTab.click();
-    }
-
-    const phoneField = page
-      .getByLabel(/手机号|手机|phone/i)
-      .or(page.locator('input[type="tel"]'))
-      .first();
-    const passwordField = page
-      .getByPlaceholder(/密码|password/i)
-      .or(page.locator('input[type="password"]'))
-      .first();
-    const loginButton = page.getByRole("button", { name: /登录|sign ?in|login/i }).first();
-    if (!(await phoneField.isVisible().catch(() => false)) || !(await loginButton.isVisible().catch(() => false))) {
-      throw new Error(
-        `登录表单未找到（loginPath=${loginPath}）；请在 pilot-baseline.json 配置正确路径，或检查页面选择器`,
-      );
-    }
-    await phoneField.fill(phone);
-    await passwordField.fill(password);
-    await loginButton.click();
-    await page.waitForLoadState("domcontentloaded");
-    await page
-      .waitForURL((u) => !/\/login|\/signin|\/sign-in/i.test(u.pathname), { timeout: 20_000 })
-      .catch(() => undefined);
-    // The shell becomes usable before the route settles; jumping to /customer too
-    // early used to land on the tenant picker (/select) instead.
-    await page
-      .getByText("我的工单")
-      .first()
-      .waitFor({ state: "visible", timeout: 20_000 })
-      .catch(() => undefined);
+    await loginPilotPage(page, pilotBase, opts?.loginPath?.trim() || "/admin/login");
 
     const destination = `${baseNorm}${targetPath.startsWith("/") ? targetPath : `/${targetPath}`}`;
     await page.goto(destination, { waitUntil: "domcontentloaded", timeout: 45_000 });

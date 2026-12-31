@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { DetectionReport } from "@testpilot/detect";
 import { businessCoverage } from "./route-coverage.js";
-import { itemTexts, planReadOnlyCases } from "./read-only-suite.js";
+import { itemTexts, planReadOnlyCases, routesNeedingContent } from "./read-only-suite.js";
 import type { StoredTest } from "./store.js";
 
 function profile(): DetectionReport {
@@ -64,6 +64,22 @@ function approvedReal(path: string): StoredTest {
     updatedAt: new Date().toISOString(),
   };
 }
+
+test("repeat scans reuse ids and only reopen frame routes with unresolved evidence", () => {
+  const input = { profile: profile(), targetMode: "real" as const, tests: [] };
+  const a = planReadOnlyCases({ ...input, detectionId: "first" });
+  const b = planReadOnlyCases({ ...input, detectionId: "next-day" });
+  assert.ok(a.length);
+  assert.deepEqual(a.map(t => t.testId), b.map(t => t.testId));
+  assert.deepEqual(routesNeedingContent(input.profile, []).routes, ["/gallery/", "/inbox/"]);
+  const approved = [approvedReal("/inbox"), approvedReal("/gallery/")];
+  assert.deepEqual(routesNeedingContent(input.profile, approved).routes, ["/gallery/"]);
+  const profileWithList = profile();
+  profileWithList.frameSurfaces![1]!.elements.push({ role: "table" });
+  assert.deepEqual(routesNeedingContent(profileWithList, approved).routes, ["/gallery/", "/inbox/"]);
+  const different = { ...input.profile, target: { ...input.profile.target, url: "https://another.example.com" } };
+  assert.notEqual(planReadOnlyCases({ ...input, profile: different, detectionId: "first" })[0]?.testId, a[0]?.testId);
+});
 
 test("plans load and search cases only for uncovered real routes", () => {
   const cases = planReadOnlyCases({

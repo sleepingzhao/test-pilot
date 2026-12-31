@@ -19,6 +19,7 @@ export function readOnlyGuardEnabled(): boolean {
 }
 
 export function shouldReadOnlyNetwork(baseUrl: string, policy?: TestPolicy): boolean {
+  if (policy?.readOnlyNetwork) return true;
   if (!readOnlyGuardEnabled()) return false;
   return isRealTarget(baseUrl) && policy?.allowMutation !== true;
 }
@@ -34,10 +35,9 @@ export function primaryTargetBaseUrl(
   env: RunEnvironment = buildRunEnvironment(fallbackBaseUrl),
 ): string {
   const primaryActor = ir.actors?.find((actor) => actor.id === "primary") ?? ir.actors?.[0];
-  const baseUrl = primaryActor?.baseUrl ?? ir.baseUrl;
-  const ref = primaryActor?.baseUrlRef ?? ir.baseUrlRef;
-  const fromRef = ref ? env.baseUrlRefs?.[ref] : undefined;
-  return baseUrl?.trim() || fromRef?.trim() || fallbackBaseUrl;
+  const actorRef = primaryActor?.baseUrlRef && env.baseUrlRefs?.[primaryActor.baseUrlRef];
+  const fromRef = ir.baseUrlRef && env.baseUrlRefs?.[ir.baseUrlRef];
+  return primaryActor?.baseUrl?.trim() || actorRef?.trim() || ir.baseUrl?.trim() || fromRef?.trim() || fallbackBaseUrl;
 }
 
 export function runOptionsFor(
@@ -58,6 +58,9 @@ export function runOptionsFor(
     options.login = (page, _context, url, account) => loginRealPage(page, url, account ?? "primary");
     // Evidence policy is independent of the write guard: real targets never keep
     // screenshots/trace or payload bodies on disk (V7-12c).
+    options.realTarget = true;
+  } else if (ir.baseUrlRef === "pilot-admin" && ir.policy?.readOnlyNetwork) {
+    // Pilot login is part of the learned IR. Never trace the form or persist its payload.
     options.realTarget = true;
   }
   if (shouldReadOnlyNetwork(targetBaseUrl, ir.policy)) {
@@ -87,10 +90,11 @@ export function searchTrialEnvironmentKey(ir: TestIR, options: RunOptions): stri
   const source = {
     ...executionContext(ir, options),
     actors: actors.map(actor => {
-      const identity = options.realTarget ? realLoginConfig(actor.account) : null;
+      const identity = options.login ? realLoginConfig(actor.account) : null;
       return { ...actor, tenant: identity?.enterpriseId, user: identity?.userId };
     }),
-    loginProfile: options.realTarget ? process.env.TESTPILOT_REAL_LOGIN_PROFILE_JSON : undefined,
+    loginProfile: options.login ? process.env.TESTPILOT_REAL_LOGIN_PROFILE_JSON : undefined,
+    pilotUser: ir.baseUrlRef === "pilot-admin" ? process.env.TESTPILOT_ENV_ADMIN_PHONE : undefined,
   };
   return createHash("sha256").update(JSON.stringify(source)).digest("hex");
 }

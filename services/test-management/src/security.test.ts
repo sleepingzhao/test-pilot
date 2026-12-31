@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import sensible from "@fastify/sensible";
 import Fastify from "fastify";
@@ -41,7 +41,7 @@ test("storage ids reject traversal and uppercase", () => {
 test("path containment rejects sibling-prefix and parent escapes", () => {
   assert.equal(isWithin("/a/b", "/a/b/c"), true);
   assert.equal(isWithin("/a/b", "/a/bc"), false);
-  assert.equal(resolveWithin("/a/b", "c/d"), "/a/b/c/d");
+  assert.equal(resolveWithin("/a/b", "c/d"), resolve("/a/b/c/d"));
   assert.equal(resolveWithin("/a/b", "../c"), null);
   assert.equal(resolveWithin("/a/b", "/etc/passwd"), null);
 });

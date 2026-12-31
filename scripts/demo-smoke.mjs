@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Headless demo regression (no API): starts static demo on 4173, runs two IR smokes.
+ * Headless demo regression (no API): starts static demo on 4173, runs the built CLI.
  */
 import { spawn } from "node:child_process";
 import { mkdir, readdir, rm, stat } from "node:fs/promises";
@@ -56,9 +56,9 @@ try {
   await mkdir(smokeRuns, { recursive: true });
   for (const t of tests) {
     const proc = spawn(
-      "pnpm",
+      process.execPath,
       [
-        "cli",
+        join(root, "packages/cli/dist/cli.js"),
         "run",
         t,
         "--base-url",

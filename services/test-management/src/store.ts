@@ -1,8 +1,10 @@
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { link, mkdir, readFile, readdir, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { TestIR } from "@testpilot/test-ir";
 import type { RunResult } from "@testpilot/runner-web";
 import { isSafeRunId, isSafeTestId } from "./security.js";
+import { createMutex } from "./batch-parallel.js";
 import {
   findRunFile,
   listRunFiles,
@@ -43,6 +45,10 @@ export type StoredTest = {
   assertionConfigHash?: string;
   intentSummary?: string;
   sourceChannel?: "intent" | "prd" | "record" | "api" | "mechanism" | "suite";
+  /** Scope of an automatically learned case. No URLs or account data in this key. */
+  learnedScope?: string;
+  /** A reviewer saved this suite draft. A later scan must not approve it for them. */
+  suiteEdited?: boolean;
   /** Planner uncertainties shown in review (not used at runtime). */
   plannerNotes?: string[];
   updatedAt: string;
@@ -53,6 +59,8 @@ export type StoredRun = RunResult & {
   testTitle: string;
   /** Draft trial runs are evidence, not regression runs; excluded from metrics. */
   trial?: boolean;
+  /** All generated trials in one autonomous job share one retention slot. */
+  trialGroupId?: string;
   /** Hash of the exact IR submitted for this trial, including unsaved edits. */
   trialIrHash?: string;
   trialEnvironmentKey?: string;
@@ -91,6 +99,8 @@ export type RecordJob = {
 };
 
 export class FileStore {
+  private readonly testWrites = createMutex();
+
   constructor(private root: string) {}
 
   async init() {
@@ -138,25 +148,64 @@ export class FileStore {
     }
   }
 
-  async saveTest(test: StoredTest): Promise<void> {
+  /** Publish whole JSON files so preview and regression cannot read a partial edit. */
+  private async publishTest(test: StoredTest, exclusive = false, beforePublish?: () => Promise<void>): Promise<void> {
     if (!isSafeTestId(test.id)) throw new Error(`invalid test id: ${test.id}`);
-    await writeFile(join(this.root, "tests", `${test.id}.json`), JSON.stringify(test, null, 2));
+    const path = join(this.root, "tests", `${test.id}.json`);
+    const tmp = path + "." + randomUUID() + ".tmp";
+    try {
+      await writeFile(tmp, JSON.stringify(test, null, 2), { flag: "wx", mode: 0o600 });
+      // An approval may only become runnable after its audit entry is durable.
+      await beforePublish?.();
+      if (exclusive) await link(tmp, path);
+      else await rename(tmp, path);
+    } finally {
+      await unlink(tmp).catch(() => undefined);
+    }
+  }
+
+  async saveTest(test: StoredTest, beforePublish?: () => Promise<void>): Promise<void> {
+    await this.testWrites.run(() => this.publishTest(test, false, beforePublish));
+  }
+
+  /** An in-flight automatic trial may finish after an edit, manual approval or deletion. */
+  async saveTestIfCurrent(expected: StoredTest, next: StoredTest, beforePublish?: () => Promise<void>): Promise<boolean> {
+    return this.testWrites.run(async () => {
+      const current = await this.getTest(expected.id);
+      if (expected.id !== next.id || JSON.stringify(current) !== JSON.stringify(expected)) return false;
+      await this.publishTest(next, false, beforePublish);
+      return true;
+    });
+  }
+
+  /** Two scans can discover the same scene. Never replace an existing draft or approval. */
+  async createTest(test: StoredTest): Promise<boolean> {
+    if (!isSafeTestId(test.id)) throw new Error("invalid test id");
+    try {
+      await this.testWrites.run(() => this.publishTest(test, true));
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
+      throw err;
+    }
   }
 
   async deleteTest(id: string): Promise<void> {
     if (!isSafeTestId(id)) return;
-    const { unlink } = await import("node:fs/promises");
-    await unlink(join(this.root, "tests", `${id}.json`)).catch(() => {});
+    await this.testWrites.run(() => unlink(join(this.root, "tests", `${id}.json`)).catch(() => {}));
   }
 
   async saveRun(run: StoredRun): Promise<void> {
     if (!isSafeRunId(run.runId)) throw new Error(`invalid run id: ${run.runId}`);
-    const sessionId = run.batchId ? sessionIdForBatch(run.batchId) : sessionIdForRun(run.runId);
+    if (run.trialGroupId !== undefined && (!run.trial || run.batchId || !/^auto_[0-9a-f]{32}$/.test(run.trialGroupId))) {
+      throw new Error("invalid trial group");
+    }
+    const sessionId = run.batchId ? sessionIdForBatch(run.batchId) : sessionIdForRun(run.trialGroupId ?? run.runId);
     const path = sessionRunFilePath(this.root, sessionId, run.runId);
     await mkdir(dirname(path), { recursive: true });
     await writeFile(path, JSON.stringify(run, null, 2));
     if (!run.batchId) {
-      // Standalone trials own their session; keep its summary in sync.
+      // A standalone trial owns one session. Autonomous trials are appended serially.
       const existing = await readSessionMeta(this.root, sessionId);
       const runIds = [...new Set([...(existing?.runIds ?? []), run.runId])];
       const meta: SessionMeta = {
@@ -164,7 +213,7 @@ export class FileStore {
         kind: "trial",
         startedAt: existing?.startedAt || run.startedAt,
         completedAt: run.completedAt,
-        status: run.status,
+        status: run.trialGroupId && (existing?.status === "failed" || existing?.status === "error") ? existing.status : run.status,
         runIds,
       };
       await writeFile(sessionMetaPath(this.root, sessionId), JSON.stringify(meta, null, 2));
@@ -182,9 +231,10 @@ export class FileStore {
     }
   }
 
-  async listRuns(limit = 30): Promise<StoredRun[]> {
+  async listRuns(limit = 30, kind?: "trial" | "batch"): Promise<StoredRun[]> {
     const runs: StoredRun[] = [];
     for (const ref of await listRunFiles(this.root)) {
+      if (kind && ref.kind !== kind) continue;
       try {
         runs.push(JSON.parse(await readFile(ref.path, "utf8")) as StoredRun);
       } catch {

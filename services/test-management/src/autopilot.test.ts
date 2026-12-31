@@ -98,6 +98,23 @@ function approved(base: string, id: string, text = "Workspace"): StoredTest {
     approvalStatus: "approved", updatedAt: new Date().toISOString() };
 }
 
+test("preview lists only approved, runnable cases that explicitly allow writes", async t => {
+  const f = await fixture(t, (_, res) => res.end());
+  await f.store.saveTest(approved(f.baseUrl, "read"));
+  for (const id of ["write", "draft", "stale", "other"]) {
+    const item = approved(f.baseUrl, id);
+    item.ir.policy = { allowMutation: true };
+    if (id !== "stale") item.irHash = computeIRHash(item.ir);
+    if (id === "draft") item.approvalStatus = "draft";
+    if (id === "other") item.learnedScope = "another-scope";
+    await f.store.saveTest(item);
+  }
+  const preview = await f.preview();
+  assert.equal(preview.approved, 2);
+  assert.equal(preview.blocked, 1);
+  assert.deepEqual(preview.mutationTestIds, ["write"]);
+});
+
 test("cold learning, restart, reuse, new menu and control: no duplicate browser exploration", async t => {
   const launch = t.mock.method(chromium, "launch");
   const requests: string[] = [];
@@ -916,4 +933,218 @@ test("blocked automatic writes leave a draft, even if the heading assertion pass
   assert.equal(next.previousTrials?.[0]?.runId, run?.runId);
   assert.equal(next.previousTrials?.[0]?.status, "failed");
   assert.equal(writes, 0);
+});
+
+test("nested SPA views retain their parent, isolate identical labels and replay actual content", async t => {
+  let broken = false;
+  let dangerous = 0;
+  const f = await fixture(t, (req, res) => {
+    if (req.url === "/danger") dangerous++;
+    res.setHeader("content-type", "text/html");
+    res.end(`<nav><button onclick="openArea('North')">North</button>
+      <button onclick="openArea('South')">South</button></nav><h1>Dashboard</h1>
+      <nav id="inner"></nav><nav id="third"></nav>
+      <script>
+        function heading(value) { document.querySelector("h1").textContent = value; }
+        function openArea(area) {
+          heading(area + " summary");
+          setTimeout(() => {
+            inner.innerHTML = '<button role="tab">History</button><button role="tab" onclick="fetch(&quot;/danger&quot;)">Delete</button>';
+            inner.firstChild.onclick = () => {
+              if (${broken} && area === "South") return;
+              heading(area + " history");
+              third.innerHTML = '<button role="tab">Archive</button>';
+              third.firstChild.onclick = () => heading(area + " archive");
+            };
+          }, 130);
+        }
+      </script>`);
+  });
+  const first = await f.run();
+  assert.equal(first.regression.passed, 7, JSON.stringify(first));
+  assert.equal(first.pages.pending, 0);
+  const learned = await f.store.listTests();
+  const archive = learned.filter(tc => tc.ir.steps.at(-1)?.target?.name === "Archive");
+  assert.equal(archive.length, 2);
+  for (const tc of archive) {
+    const area = tc.ir.steps[1]!.target!.name!;
+    assert.deepEqual(tc.ir.steps.slice(1).map(step => step.target?.name), [area, "History", "Archive"]);
+    assert.equal(tc.ir.assertions.find(a => a.id === "visible")?.target?.name, area + " archive");
+  }
+  await f.restart();
+  const replay = await f.run();
+  assert.equal(replay.regression.passed, 7, JSON.stringify(replay));
+  assert.equal(replay.pages.opened, 0);
+  assert.equal(replay.trials.length, 0);
+  assert.deepEqual(replay.pages.changed, []);
+  broken = true;
+  const negative = await f.run({ mode: "replay" });
+  assert.equal(negative.outcome, "failed");
+  assert.equal(negative.regression.passed, 5);
+  assert.equal(dangerous, 0);
+});
+
+test("pending child tabs resume by hash after restart without storing their labels", async t => {
+  const f = await fixture(t, (req, res) => {
+    res.setHeader("content-type", "text/html");
+    if (req.url !== "/") return res.end("<h1>Office " + req.url?.slice(1) + "</h1>");
+    const links = Array.from({ length: 8 }, (_, i) => '<a href="/o' + i + '">Office ' + i + '</a>').join("");
+    res.end(`<h1>Home screen</h1><nav>${links}
+      <button onclick="reveal()">PrivateParent</button>
+      <button hidden id="child" role="tab" onclick="document.querySelector('h1').innerText='Child panel'">PrivateLeaf</button>
+      </nav><script>function reveal(){ child.hidden=false; document.querySelector('h1').innerText='Parent panel'; }</script>`);
+  }, false);
+  const first = await f.run();
+  assert.equal(first.pages.opened, 10);
+  assert.equal(first.pages.pending, 1);
+  const dir = join(f.dataRoot, "autopilot");
+  assert.doesNotMatch(await readFile(join(dir, (await readdir(dir))[0]!), "utf8"), /PrivateParent|PrivateLeaf/);
+  await f.restart();
+  const next = await f.run();
+  assert.equal(next.pages.opened, 1);
+  assert.equal(next.pages.pending, 0);
+  const leaf = await f.store.getTest(next.trials[0]!.testId);
+  assert.deepEqual(leaf?.ir.steps.slice(1).map(s => s.target?.name), ["PrivateParent", "PrivateLeaf"]);
+});
+
+test("approved writes verify persisted state, clean on assertion failure and never repeat after failed cleanup", async t => {
+  const records = new Set<string>();
+  let created = 0, removed = 0, wrong = false, refuse = false;
+  const prompts: string[] = [];
+  const f = await fixture(t, (req, res) => {
+    const path = req.url!;
+    res.setHeader("content-type", "application/json");
+    if (path === "/chat/completions") {
+      let data = "";
+      req.on("data", part => { data += part; });
+      req.on("end", () => {
+        prompts.push(data);
+        const content = JSON.stringify({ items: [{ index: 0, advice: "检查清理请求的权限和本轮残留记录。" }] });
+        res.end(JSON.stringify({ choices: [{ message: { content } }], usage: { total_tokens: 20 } }));
+      });
+      return;
+    }
+    if (path === "/") {
+      res.setHeader("content-type", "text/html");
+      return res.end("<h1>Workspace</h1>");
+    }
+    if (req.method === "POST" && path === "/private-items") {
+      const id = "row-" + ++created;
+      records.add(id);
+      res.writeHead(201);
+      return res.end(JSON.stringify({ id }));
+    }
+    const id = path.split("/").at(-1)!;
+    if (req.method === "DELETE" && records.has(id)) {
+      if (refuse) { res.writeHead(503); return res.end("private cleanup failure"); }
+      removed++;
+      records.delete(id);
+      return res.end("{}");
+    }
+    res.end(JSON.stringify({ found: records.has(id) && !wrong }));
+  });
+  const item = approved(f.baseUrl, "private-workflow");
+  item.ir.steps = [
+    { id: "create", action: "request", method: "POST", path: "/private-items",
+      body: { ref: "test-{{runId}}" }, saveFields: { rowId: "id" } },
+    { id: "read", action: "request", method: "GET", path: "/private-items/{{rowId}}" },
+  ];
+  item.ir.assertions = [{ id: "stored", type: "api", stepRef: "read", oracle: "api-contract",
+    expect: { statusCode: 200, responseJsonBody: { found: true } } }];
+  item.ir.policy = { allowMutation: true, cleanup: "always", retry: { attempts: 1, on: ["TEST_DATA", "ENVIRONMENT"] } };
+  item.ir.teardownSteps = [{ id: "clean", action: "request", method: "DELETE", path: "/private-items/{{rowId}}" }];
+  item.irHash = computeIRHash(item.ir);
+  await f.store.saveTest(item);
+  const ok = await f.run({ mode: "replay" });
+  assert.equal(ok.regression.passed, 1, JSON.stringify(ok));
+  assert.deepEqual([created, removed, records.size], [1, 1, 0]);
+  wrong = true;
+  const bad = await f.run({ mode: "replay" });
+  assert.equal(bad.outcome, "failed");
+  assert.equal((await f.store.getRun(bad.issues[0]!.runId!))?.cleanup?.status, "passed");
+  assert.deepEqual([created, removed, records.size], [2, 2, 0]);
+  wrong = false;
+  refuse = true;
+  process.env.TESTPILOT_LLM_PROVIDER = "custom";
+  process.env.TESTPILOT_LLM_BASE_URL = f.baseUrl;
+  process.env.TESTPILOT_LLM_MODEL = "fixture-local";
+  process.env.TESTPILOT_LLM_API_KEY = "fixture-only";
+  const failed = await f.run();
+  assert.equal(failed.outcome, "failed");
+  assert.match(failed.issues[0]!.reason, /清理失败/);
+  assert.equal(failed.issues[0]!.source, "llm");
+  assert.match(prompts[0]!, /cleanupMethod.*DELETE/);
+  assert.doesNotMatch(prompts[0]!, /private|row-|fixture-only|127\.0\.0\.1|run_/);
+  assert.deepEqual([created, removed, records.size], [3, 2, 1]);
+  const run = await f.store.getRun(failed.issues[0]!.runId!);
+  assert.equal(run?.cleanup?.status, "failed");
+  assert.equal(run?.metrics.attemptCount, 1);
+});
+
+test("discovery separates transport and login errors, reuses analysis and never sends raw data", async t => {
+  const prompts: string[] = [];
+  let disconnected = true;
+  const f = await fixture(t, (req, res) => {
+    if (req.url === "/chat/completions") {
+      let data = "";
+      req.on("data", part => { data += part; });
+      req.on("end", () => {
+        prompts.push(data);
+        if (!disconnected) { res.writeHead(503); res.end("PRIVATE_ERROR"); return; }
+        res.setHeader("content-type", "application/json");
+        const content = JSON.stringify({ items: [{ index: 0, advice: "检查站点网络是否可达。" }] });
+        res.end(JSON.stringify({ choices: [{ message: { content } }], usage: { total_tokens: 12 } }));
+      });
+      return;
+    }
+    if (disconnected) return req.socket.destroy();
+    res.setHeader("content-type", "text/html");
+    res.end('<p>PRIVATE_PAGE</p><input type="text"><input type="password"><button>Forgot password</button>');
+  });
+  Object.assign(process.env, {
+    TESTPILOT_REAL_BASE_URL: f.baseUrl, TESTPILOT_REAL_LOGIN_PROFILE_JSON: JSON.stringify({ submitText: "Continue" }),
+    TESTPILOT_ENV_REAL_ENTERPRISE_ID: "PRIVATE_TENANT", TESTPILOT_ENV_REAL_USER_ID: "PRIVATE_USER",
+    TESTPILOT_ENV_REAL_PASSWORD: "PRIVATE_PASSWORD", TESTPILOT_LLM_PROVIDER: "custom",
+    TESTPILOT_LLM_BASE_URL: f.baseUrl, TESTPILOT_LLM_MODEL: "fixture-local", TESTPILOT_LLM_API_KEY: "PRIVATE_KEY",
+  });
+  const offline = await f.run({ target: "real" });
+  assert.equal(offline.outcome, "review");
+  assert.equal(offline.pages.pending, 1);
+  assert.match(offline.issues[0]!.reason, /连接/);
+  assert.equal(offline.issues[0]!.source, "llm");
+  const request = JSON.parse(prompts[0]!);
+  assert.equal(request.response_format.type, "json_object");
+  assert.match(request.messages[0].content, /json/i, "JSON mode requires an explicit JSON instruction");
+  assert.match(prompts[0]!, /CONNECTION/);
+  await f.restart();
+  assert.equal((await f.run({ target: "real" })).analysis.reused, 1);
+  disconnected = false;
+  const login = await f.run({ target: "real" });
+  assert.match(login.issues[0]!.reason, /登录/);
+  assert.equal(login.analysis.state, "fallback");
+  assert.equal(login.issues[0]!.source, "rules");
+  assert.match(prompts[1]!, /LOGIN/);
+  assert.doesNotMatch(JSON.stringify([prompts, offline, login]), /127\.0\.0\.1|PRIVATE|Forgot password|net::ERR/);
+  assert.equal(prompts.length, 2);
+});
+
+test("a nested view requires distinct content and excludes live meeting actions", async t => {
+  const f = await fixture(t, (req, res) => {
+    res.setHeader("content-type", "text/html; charset=utf-8");
+    res.end(`<nav><button onclick="openArea()">Rooms</button></nav>
+      <h1 id="title">Workspace</h1><nav hidden id="menu">
+      <button onclick="document.getElementById('title').textContent='History'"><span role="heading">History</span></button>
+      <button onclick="document.getElementById('title').textContent='Room calendar'">Calendar</button>
+      <button onclick="document.getElementById('title').textContent='Call started'">快速会议</button></nav>
+      <script>function openArea(){document.getElementById('title').textContent='Room list'; menu.hidden=false}</script>`);
+  });
+  const first = await f.run();
+  assert.equal(first.pages.opened, 4);
+  const learned = await f.store.listTests();
+  assert.ok(learned.some(test => test.ir.assertions.some(a => a.target?.name === "Room calendar")));
+  assert.ok(!learned.some(test => test.ir.assertions.some(a => a.target?.name === "History")));
+  assert.equal(first.pages.pending, 0);
+  assert.equal(first.trials.length, 3, JSON.stringify(first));
+  assert.equal(first.regression.passed, 3);
+  assert.equal((await f.run({ mode: "replay" })).regression.passed, 3);
 });

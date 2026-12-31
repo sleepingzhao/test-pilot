@@ -23,7 +23,7 @@ import { RequirementFlowView } from "./RequirementFlowView";
 import { ApiTestView } from "./ApiTestView";
 import { ApiTestEditPanel } from "./ApiTestEditPanel";
 import { SystemProfileView } from "./SystemProfileView";
-import { AutopilotView } from "./AutopilotView";
+import { AutopilotView, replayTarget } from "./AutopilotView";
 import { RegressionBaselinePanel } from "./RegressionBaselinePanel";
 import { RunDetailView } from "./RunDetailView";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -110,7 +110,7 @@ function isWriteStep(step: TestStep): boolean {
 }
 
 export function App() {
-  const [view, setView] = useState<View>("home");
+  const [view, setView] = useState<View>(replayTarget ? "autopilot" : "home");
   const [testFilter, setTestFilter] = useState<TestFilter>("all");
   const [tests, setTests] = useState<StoredTest[]>([]);
   const [runs, setRuns] = useState<StoredRun[]>([]);

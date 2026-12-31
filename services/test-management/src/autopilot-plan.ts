@@ -1,6 +1,6 @@
 import type { DetectionReport } from "@testpilot/detect";
 import type { TestIR, TestStep } from "@testpilot/test-ir";
-import { controlKey, controlTargets, pageKey, viewPath, type Observation } from "./autopilot-discovery.js";
+import { controlKey, controlTargets, pageKey, switchId, viewPath, viewSwitches, type Observation } from "./autopilot-discovery.js";
 import { digest, type Scope } from "./autopilot-scope.js";
 import { planReadOnlyCases, type ReadOnlyCandidate } from "./read-only-suite.js";
 import type { StoredTest } from "./store.js";
@@ -13,16 +13,20 @@ function sameView(t: StoredTest, observation: Observation, scope: Scope): boolea
     const url = new URL(nav.path ?? "/", t.ir.baseUrl || scope.url);
     if (url.search || viewPath(url) !== path) return false;
   } catch { return false; }
-  const switchStep = t.ir.steps.find(s => s.action === "click" && s.id === "switch-view");
-  if (!tab) return !switchStep;
-  return !!switchStep && pageKey({ path, tab: switchStep.target }) === pageKey(observation.destination);
+  const switches = viewSwitches(t.ir.steps);
+  if (!tab) return !switches.length;
+  return pageKey({ path, tab: switches.pop(), via: switches }) === pageKey(observation.destination);
 }
 
 function navigation(observation: Observation): TestStep[] {
   const { path, tab, expand } = observation.destination;
   const steps: TestStep[] = [{ id: "open", action: "navigate", path }];
   if (expand) steps.push({ id: "expand-navigation", action: "click", target: expand });
-  if (tab) steps.push({ id: "switch-view", action: "click", target: tab });
+  if (tab) {
+    [...(observation.destination.via ?? []), tab].forEach((target, i) => {
+      steps.push({ id: switchId(i), action: "click", target });
+    });
+  }
   return steps;
 }
 
@@ -49,7 +53,8 @@ export function planGaps(
       detectionId: key, profile, targetMode: scope.target, tests: view,
       autonomous: { scopeKey: key, loginSteps },
     });
-    const label = destination.tab ? " · " + (destination.tab.name ?? destination.tab.testId) : "";
+    const label = destination.tab
+      ? " · " + [...(destination.via ?? []), destination.tab].map(t => t.name ?? t.testId).join(" / ") : "";
     const steps = navigation(observation);
     const checks = new Set(view.flatMap(t => t.ir.assertions.map(a => a.target && controlKey(a.target))));
     for (const candidate of generated) {
@@ -59,7 +64,8 @@ export function planGaps(
       const visible = candidate.ir.assertions.find(a => a.id === "visible");
       if (candidate.kind === "load" && !surface.recordList && visible && view.some(t =>
         t.approvalStatus === "approved" &&
-        t.ir.steps.every(s => s.action === "navigate" || s.action === "wait" || s.id === "switch-view") &&
+        t.ir.steps.every(s => s.action === "navigate" || s.action === "wait" ||
+          (s.action === "click" && steps.some(step => step.id === s.id && step.action === "click"))) &&
         t.ir.assertions.some(a => a.type === "ui" && (
           (visible.target?.testId && a.target?.testId === visible.target.testId) ||
           (visible.target?.name && (a.target?.name === visible.target.name || a.contains === visible.target.name))

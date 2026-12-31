@@ -66,6 +66,7 @@ export type AutopilotPreview = {
   network: "guarded" | "application";
   url: string;
   approved: number;
+  mutationTestIds: string[];
   blocked: number;
   drafts: number;
   knownPages: number;

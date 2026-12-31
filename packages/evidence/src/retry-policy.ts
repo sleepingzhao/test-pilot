@@ -7,6 +7,7 @@ export type RetryDecisionInput = {
   status: "passed" | "failed" | "error";
   failureKind?: string;
   metrics?: { failureKind?: string };
+  cleanup?: { status: "passed" | "failed" | "skipped" };
   assertions: Array<{ passed: boolean }>;
 };
 
@@ -19,6 +20,9 @@ export function normalizeRetryKind(kind: string): string {
 
 export function shouldRetryAfterFailure(input: RetryDecisionInput, policy?: RetryPolicy): boolean {
   if (input.status === "passed") return false;
+  // Repeating the entire case after a failed teardown can create a second
+  // record and replace the evidence needed to clean up the first one.
+  if (input.cleanup?.status === "failed") return false;
   if (input.assertions.some((a) => !a.passed)) return false;
 
   // Legacy IRs set only `attempts`; keep retrying transient environment failures.

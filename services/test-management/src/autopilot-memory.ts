@@ -8,6 +8,8 @@ import type { Scope } from "./autopilot-scope.js";
 export type PageRef = {
   path: string;
   tabKey?: string;
+  /** Ordered hashes of the preceding switches. Omitted for legacy single tabs. */
+  parents?: string[];
 };
 
 export type LearnedPage = PageRef & {
@@ -16,6 +18,8 @@ export type LearnedPage = PageRef & {
   missing?: string[];
   /** Hash outgoing destinations so a lost menu entry is visible even when direct URLs still pass. */
   navigation?: string[];
+  /** Controls visible before the switch cannot be new child destinations. */
+  inherited?: string[];
   missingNavigation?: string[];
   unverified?: boolean;
   /** A client action stopped by the guard may leave only a shell or an error banner. */

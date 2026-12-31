@@ -82,8 +82,9 @@ async function runWorkflow(scope: Scope, job: AutopilotJob, memory: Memory, deps
         job.regression.completed++;
         if (run.status === "passed") job.regression.passed++;
         else {
-          const issue = { type: "regression" as const, testId: run.testId, runId: run.runId,
-            reason: run.metrics.failureKind ?? "回归失败" };
+          const kind = run.metrics.failureKind ?? "回归失败";
+          const reason = run.cleanup?.status === "failed" ? kind + " · 测试数据清理失败，请核对残留记录" : kind;
+          const issue = { type: "regression" as const, testId: run.testId, runId: run.runId, reason };
           job.issues.push(issue);
           const test = byId.get(run.testId);
           if (test) failures.push({ issue, run, test });
@@ -111,6 +112,7 @@ async function runWorkflow(scope: Scope, job: AutopilotJob, memory: Memory, deps
     const login = scope.target === "pilot" ? await pilotLoginSteps() : undefined;
     const candidates = planGaps(scope, pages, [...selected.approved, ...selected.drafts], login);
     discovery.reportGaps();
+    failures.push(...discovery.failures);
     job.trialTotal = candidates.length;
     for (const candidate of candidates) {
       const result = await deps.trial(candidate, scope.key, scope.mode === "refresh", await acquire(), job.id);
@@ -171,6 +173,7 @@ export function registerAutopilot(app: FastifyInstance, deps: Dependencies) {
     return {
       target: scope.target, url: scope.url.href, network: scope.network,
       approved: selection.approved.length, blocked: selection.blocked.length,
+      mutationTestIds: selection.approved.filter(t => t.ir.policy?.allowMutation === true).map(t => t.id),
       drafts: selection.drafts.length, knownPages: knownPages(memory),
       autoApprove: deps.autoApprove(), llmAvailable: !!llmPlannerConfigFromEnv(),
       lastJob: running?.key === scope.key ? running.job : memory.lastJob,

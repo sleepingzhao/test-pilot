@@ -8,6 +8,7 @@ import { chromium, type BrowserContext, type Page } from "playwright";
 import type { TestIR } from "@testpilot/test-ir";
 import { WebSocketServer, type WebSocket } from "ws";
 import { runTestIR } from "./run.js";
+import { assertReadOnlyClick, isUnsafeNavigation } from "./read-only-navigation.js";
 
 function readBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -537,4 +538,26 @@ test("realTarget evidence policy drops screenshots, trace, and response bodies",
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+});
+
+test("live meeting actions stay out of exploration, including controls with misleading labels", async t => {
+  for (const label of ["快速会议", "加入会议", "预约会议", "发起视频通话", "Meet now", "Join a meeting", "/start-call"]) {
+    assert.equal(isUnsafeNavigation(label), true, label);
+  }
+  for (const label of ["会议", "历史会议", "会议记录", "Meeting history", "/calendar"]) {
+    assert.equal(isUnsafeNavigation(label), false, label);
+  }
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setContent(`<nav>
+    <button aria-label="History">快速会议</button>
+    <button title="Join meeting">Room</button>
+    <button data-testid="start-call">Call</button>
+    <button>历史会议</button>
+  </nav>`);
+  const root = new URL("https://example.test");
+  const buttons = page.locator("button");
+  for (let i = 0; i < 3; i++) await assert.rejects(assertReadOnlyClick(buttons.nth(i), root), /已阻止/);
+  await assertReadOnlyClick(buttons.nth(3), root);
 });

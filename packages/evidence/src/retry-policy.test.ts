@@ -101,3 +101,11 @@ test("maxRunAttempts caps extra retries at 5", () => {
   assert.equal(maxRunAttempts({ attempts: 99, on: ["ENVIRONMENT"] }), 6);
   assert.equal(maxRunAttempts(undefined), 1);
 });
+
+test("a failed teardown prevents replay even when the primary error is retryable", () => {
+  const run = { status: "failed" as const, metrics: { failureKind: "ENVIRONMENT" }, assertions: [{ passed: true }] };
+  const policy = { attempts: 1, on: ["ENVIRONMENT"] };
+  for (const status of ["passed", "failed"] as const) {
+    assert.equal(shouldRetryAfterFailure({ ...run, cleanup: { status } }, policy), status === "passed");
+  }
+});

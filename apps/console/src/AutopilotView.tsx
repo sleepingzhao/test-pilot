@@ -14,6 +14,8 @@ const outcomes = { passed: "回归通过", failed: "回归失败", review: "待�
 const reasons = { regression: "回归失败", trial: "试跑异常", blocked: "未执行", discovery: "探索缺口" };
 const sources = { rules: "规则建议", llm: "模型建议", memory: "复用建议" };
 const settingsKey = "testpilot.autopilot.scope";
+const preset = import.meta.env.VITE_TESTPILOT_REPLAY_TARGET;
+export const replayTarget = preset === "demo" || preset === "pilot" || preset === "real" ? preset : undefined;
 
 function routeLabels(paths: string[]) {
   const counts = new Map<string, number>();
@@ -22,6 +24,7 @@ function routeLabels(paths: string[]) {
 }
 
 function rememberedScope(): { target: AutopilotTarget; customUrl: string } {
+  if (replayTarget) return { target: replayTarget, customUrl: "" };
   try {
     const saved = JSON.parse(sessionStorage.getItem(settingsKey) ?? "null");
     if (saved && Object.hasOwn(environments, saved.target) && typeof saved.customUrl === "string") return saved;
@@ -128,7 +131,7 @@ function JobResult({ job, tests, onRun, onReview, onBatch }: Omit<Props, "onRefr
 
 export function AutopilotView(props: Props) {
   const [scope, setScope] = useState(rememberedScope);
-  const [mode, setMode] = useState<AutopilotMode>("auto");
+  const [mode, setMode] = useState<AutopilotMode>(replayTarget ? "replay" : "auto");
   const [llm, setLlm] = useState(() => {
     try { return sessionStorage.getItem("testpilot.autopilot.llm") !== "off"; } catch { return true; }
   });
@@ -260,7 +263,15 @@ export function AutopilotView(props: Props) {
         {mode !== "replay" && <p className="ap-note">{preview?.autoApprove ?
           "已开启自动批准。新用例通过试跑和审批校验后加入回归。" :
           "新增检查试跑通过后等待审批。"}</p>}
-        <p className="ap-note">已批准用例按原策略执行，可能写入业务数据。</p>
+        {preview?.mutationTestIds?.length ? <div className="ap-warn">
+          <b>{preview.mutationTestIds.length} 条用例允许写入</b>
+          {preview.mutationTestIds.map(id => {
+            const test = props.tests.find(t => t.id === id);
+            const cleanup = test?.ir.policy?.cleanup;
+            return <div key={id}>{test?.title ?? id} · {!test ? "请核对清理策略" :
+              cleanup === "always" ? "结束时尝试清理" : cleanup === "on-success" ? "成功后尝试清理" : "不自动清理"}</div>;
+          })}
+        </div> : <p className="ap-note">已批准用例按原策略执行，可能写入业务数据。</p>}
         <button className="btn btn-primary" disabled={!preview || busy || !!error || (mode === "replay" && !preview.approved)}
           onClick={() => void start()}>{busy ? "运行中…" : mode === "replay" ? "运行已批准回归" : mode === "refresh" ? "回归并重新扫描" : "开始自主测试"}</button>
       </aside>

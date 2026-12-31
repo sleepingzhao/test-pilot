@@ -223,6 +223,7 @@ export function resolveSameOriginRequestUrl(path: string | undefined, baseUrl: s
 
 type ExecuteStepOptions = {
   failOnHttpError?: boolean;
+  strictUi?: boolean;
   navigationRoot?: URL;
 };
 
@@ -242,6 +243,23 @@ async function executeStep(
   const started = Date.now();
   const root: LocatorRoot = step.frame ? page.frameLocator(step.frame) : page;
   try {
+    const locate = async (target: TargetLocator, timeout = 4_000) => {
+      if (target.name?.includes("{{runId}}")) {
+        // A run marker identifies the record, not a hint. Never fall back to
+        // a substring, a generic test id or the first of several matching rows.
+        const name = target.name.replaceAll("{{runId}}", () => runId);
+        let exact = target.role
+          ? root.getByRole(target.role as Parameters<Page["getByRole"]>[0], { name, exact: true })
+          : root.getByText(name, { exact: true });
+        if (target.testId) exact = exact.and(root.getByTestId(target.testId));
+        if (target.css) exact = exact.and(root.locator(target.css));
+        if (target.label) exact = exact.and(root.getByLabel(target.label, { exact: true }));
+        if (target.placeholder) exact = exact.and(root.getByPlaceholder(target.placeholder, { exact: true }));
+        await exact.waitFor({ state: "visible", timeout });
+        return exact;
+      }
+      return resolveStepLocator(root, target, timeout, !!options?.navigationRoot || !!options?.strictUi);
+    };
     switch (step.action) {
       case "navigate": {
         const path = step.path ?? "/";
@@ -262,7 +280,7 @@ async function executeStep(
       }
       case "click": {
         if (!step.target) throw new Error("click requires target");
-        const loc = await resolveStepLocator(root, step.target, 4_000, !!options?.navigationRoot);
+        const loc = await locate(step.target);
         if (options?.navigationRoot) await assertReadOnlyClick(loc, options.navigationRoot);
         await loc.click({ timeout: 15_000 });
         break;
@@ -272,7 +290,7 @@ async function executeStep(
         const raw = step.value ?? (step.valueRef ? refs[step.valueRef] : undefined);
         if (raw === undefined) throw new Error("fill requires value or resolvable valueRef");
         const value = raw.replace(/\{\{runId\}\}/g, runId);
-        const loc = await resolveStepLocator(root, step.target, 4_000, !!options?.navigationRoot);
+        const loc = await locate(step.target);
         await loc.fill(value, { timeout: 15_000 });
         break;
       }
@@ -281,7 +299,7 @@ async function executeStep(
         const raw = step.value ?? (step.valueRef ? refs[step.valueRef] : undefined);
         if (raw === undefined) throw new Error("select requires value or resolvable valueRef");
         const value = raw.replace(/\{\{runId\}\}/g, runId);
-        const loc = await resolveStepLocator(root, step.target);
+        const loc = await locate(step.target);
         await loc.selectOption(value, { timeout: 15_000 });
         break;
       }
@@ -296,7 +314,7 @@ async function executeStep(
             throw new Error("Expected baseline records were not visible in the search results container");
           }
         } else if (step.target) {
-          await resolveStepLocator(root, step.target, 15_000, !!options?.navigationRoot);
+          await locate(step.target, 15_000);
         } else {
           await page.waitForLoadState("domcontentloaded");
           await page
@@ -308,7 +326,7 @@ async function executeStep(
       case "selectCascader": {
         if (!step.target) throw new Error("selectCascader requires target");
         await executeSelectCascader(page, step, async () => {
-          const loc = await resolveStepLocator(root, step.target!);
+          const loc = await locate(step.target!);
           await loc.click({ timeout: 15_000 });
         });
         break;
@@ -320,7 +338,7 @@ async function executeStep(
           throw new Error("upload step must not store a file path in value; resolve it from valueRef");
         }
         const filePath = resolveUploadFixturePath(step.valueRef, refs, env);
-        const loc = await resolveStepLocator(root, step.target);
+        const loc = await locate(step.target);
         await loc.setInputFiles(filePath, { timeout: 15_000 });
         break;
       }
@@ -435,10 +453,16 @@ async function runTeardown(
   readOnlyNetwork?: boolean,
 ): Promise<CleanupResult> {
   const steps: StepResult[] = [];
+  const scopedUi = ir.teardownSteps?.some(step => step.target?.name?.includes("{{runId}}"));
+  let uiFailed = false;
   for (const step of ir.teardownSteps ?? []) {
+    // A later generic Delete/Confirm depends on selecting this run's record.
+    // Independent API cleanup can still use its captured id.
+    if (uiFailed && step.action !== "request") continue;
     const blocked = readOnlyNetwork ? readOnlyBlockedMessage(step) : undefined;
     if (blocked) {
       steps.push({ stepId: step.id, status: "failed", durationMs: 0, message: blocked });
+      if (scopedUi && step.action !== "request") uiFailed = true;
       continue;
     }
     const result = await executeStep(
@@ -452,8 +476,9 @@ async function runTeardown(
       vars,
       secrets,
       recordNetworkEntry,
-      { failOnHttpError: true },
+      { failOnHttpError: true, strictUi: scopedUi },
     );
+    if (scopedUi && result.status === "failed" && step.action !== "request") uiFailed = true;
     steps.push(result);
   }
   const failed = steps.filter((s) => s.status === "failed");

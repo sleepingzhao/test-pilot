@@ -261,3 +261,40 @@ test("always cleanup runs when a later main step fails", async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+for (const scenario of ["unique", "ambiguous", "missing", "wrong-scope"] as const) {
+  test("run-scoped UI cleanup requires one exact record: " + scenario, async () => {
+    const clicks: string[] = [];
+    const server = createServer((req, res) => {
+      if (req.url?.startsWith("/clicked/")) clicks.push(req.url);
+      res.setHeader("content-type", "text/html");
+      const item = '<button onclick="fetch(\'/clicked/current\')">Item run-42</button>';
+      res.end(`<h1>Saved items</h1>
+        <button onclick="fetch('/clicked/other')">Item run-420</button>
+        ${item.repeat(scenario === "ambiguous" ? 2 : scenario === "missing" ? 0 : 1)}
+        <button onclick="fetch('/clicked/delete')">Delete</button>`);
+    });
+    const baseUrl = "http://127.0.0.1:" + await listen(server);
+    try {
+      const target = { role: "button", name: "Item {{runId}}",
+        ...(scenario === "wrong-scope" ? { testId: "different-record" } : {}) };
+      const ir = cleanupIr(baseUrl, {
+        steps: [{ id: "open", action: "navigate", path: "/" },
+          ...(scenario === "unique" ? [{ id: "visible", action: "wait" as const, target }] : [])],
+        assertions: [{ id: "loaded", type: "ui", target: { role: "heading", name: "Saved items" }, oracle: "human-approved" }],
+        teardownSteps: [
+          { id: "select", action: "click", target },
+          { id: "delete", action: "click", target: { role: "button", name: "Delete" } },
+        ],
+      });
+      const result = await runTestIR(ir, { runId: "run-42", env: { baseUrl }, headless: true });
+      const expected = scenario === "unique" ? "passed" : "failed";
+      assert.equal(result.status, expected);
+      assert.equal(result.cleanup?.status, expected);
+      assert.deepEqual(clicks, scenario === "unique" ? ["/clicked/current", "/clicked/delete"] : []);
+      assert.equal(target.name, "Item {{runId}}");
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+}

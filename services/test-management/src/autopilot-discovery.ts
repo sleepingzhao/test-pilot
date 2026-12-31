@@ -5,13 +5,14 @@ import { readNavigation, type AutopilotJob, type SurfaceSnapshot } from "@testpi
 import { redactStringBody } from "@testpilot/evidence";
 import { assertReadOnlyClick, installNavigationGuard, installReadOnlyNetworkGuard, isUnsafeNavigation, type RunOptions } from "@testpilot/runner-web";
 import type { Locator } from "@testpilot/test-ir";
+import type { DiscoveryFailure } from "./autopilot-analysis.js";
 import { loginPilotPage } from "./pilot-intake-snapshot.js";
 import { loginRealPage, redactRealCredentialHints } from "./real-login.js";
 import { digest, hasSensitiveValue, inScope, safePath, type Scope } from "./autopilot-scope.js";
 import type { LearnedPage, Memory, PageRef } from "./autopilot-memory.js";
 import type { StoredTest } from "./store.js";
 
-type Destination = PageRef & { tab?: Locator; expand?: Locator };
+type Destination = PageRef & { tab?: Locator; via?: Locator[]; expand?: Locator };
 export type Observation = {
   destination: Destination;
   surface: SurfaceSnapshot;
@@ -20,6 +21,7 @@ export type Observation = {
   links: Destination[];
 };
 
+const MAX_SWITCHES = 3;
 const MAX_VISITS = 10;
 const MAX_PAGES = 120;
 
@@ -39,12 +41,31 @@ function allowedDestination(scope: Scope, url: URL) {
     !isUnsafeNavigation(decodeURIComponent(path)) && !/\/(login|sign-in|signin|oauth|auth|api)(\/|$)/i.test(path));
 }
 
-export function pageKey({ path, tab, tabKey }: Destination): string {
-  return tabKey ?? digest([path, tab?.testId, tab?.role, tab?.name]);
+function switchKey(path: string, tab?: Locator): string {
+  return digest([path, tab?.testId, tab?.role, tab?.name]);
 }
 
-function reference(dest: Destination): PageRef {
-  return dest.tab || dest.tabKey ? { path: dest.path, tabKey: pageKey(dest) } : { path: dest.path };
+function reference({ path, tab, via, tabKey, parents }: Destination): PageRef {
+  if (!tab) return tabKey ? { path, tabKey, parents } : { path };
+  return { path, tabKey: switchKey(path, tab), parents: via?.length ? via.map(t => switchKey(path, t)) : undefined };
+}
+
+export function pageKey(dest: Destination): string {
+  const { path, tabKey, parents } = reference(dest);
+  if (parents?.length) return digest([path, parents, tabKey]);
+  return tabKey ?? switchKey(path);
+}
+
+export function switchId(index: number): string {
+  return index ? "switch-view-" + (index + 1) : "switch-view";
+}
+
+export function viewSwitches(steps: StoredTest["ir"]["steps"]): Locator[] {
+  const switches: Locator[] = [];
+  for (const step of steps) {
+    if (step.action === "click" && step.target && step.id === switchId(switches.length)) switches.push(step.target);
+  }
+  return switches;
 }
 
 function safeTab(tab: Locator): boolean {
@@ -83,7 +104,7 @@ export function pageShape(surface: SurfaceSnapshot, links: Destination[]): Learn
   return { path: surface.route, fingerprint, controls, navigation: navigation.slice(0, MAX_PAGES) };
 }
 
-async function sample(page: Page, scope: Scope, destination: Destination): Promise<Omit<Observation, "previous"> | undefined> {
+async function sample(page: Page, scope: Scope, destination: Destination, inherited: string[] = []): Promise<Omit<Observation, "previous"> | undefined> {
   const url = new URL(page.url());
   // A switch may append internal state to the address. Reproduce the safe click,
   // never the query. Entered URLs, links and redirects still have to be clean.
@@ -148,14 +169,16 @@ async function sample(page: Page, scope: Scope, destination: Destination): Promi
       }
     } catch { /* ignore non-HTTP frames */ }
   }
-  if (!destination.tab) {
+  const via = destination.tab ? [...(destination.via ?? []), destination.tab] : [];
+  if (via.length < MAX_SWITCHES && (!destination.tab || inherited.length)) {
     for (const tab of navigation.tabs) {
-      if (safeTab(tab)) {
-        links.push({ path: surface.route, tab, expand: destination.expand });
-      }
+      if (!safeTab(tab) || inherited.includes(controlKey(tab))) continue;
+      links.push({ path: via.length ? destination.path : surface.route, tab, via, expand: destination.expand });
     }
   }
-  return { destination, surface, links, shape: pageShape(surface, links) };
+  const shape = pageShape(surface, links);
+  if (inherited.length) shape.inherited = inherited;
+  return { destination, surface, links, shape };
 }
 
 /** Only plain page loads and learned tab switches represent a clean baseline. */
@@ -165,11 +188,16 @@ function observedDestination(test: StoredTest, scope: Scope): Destination | unde
   if (test.ir.actors?.some(a => a.id !== "primary" || a.account === "alt")) return;
   const learned = test.learnedScope === scope.key;
   const expand = learned && rest[0]?.id === "expand-navigation" && rest[0]?.action === "click" ? rest.shift()?.target : undefined;
-  const tab = learned && rest[0]?.id === "switch-view" && rest[0]?.action === "click" ? rest.shift()?.target : undefined;
+  const switches = learned ? viewSwitches(rest) : [];
+  if (switches.length > MAX_SWITCHES) return;
+  for (const [index, target] of switches.entries()) {
+    if (rest[0]?.target !== target || rest[0].id !== switchId(index)) return;
+    rest.shift();
+  }
   if (rest.some(s => s.action !== "wait")) return;
   const url = new URL(open.path ?? "/", test.ir.baseUrl ?? scope.url);
   if (!allowedDestination(scope, url)) return;
-  return { path: viewPath(url), tab, expand };
+  return { path: viewPath(url), tab: switches.pop(), via: switches, expand };
 }
 
 async function openExplorer(scope: Scope, browser: Browser, stats: { blockedRequests: number }) {
@@ -222,18 +250,37 @@ async function visit(page: Page, scope: Scope, dest: Destination, expanded: Map<
     }
     dest = { ...dest, expand: dest.expand ?? expanded.get(route) };
   }
-  if (dest.tabKey) {
-    const navigation = await readNavigation(page);
-    const tab = navigation.tabs.find(tab => safeTab(tab) && pageKey({ path: dest.path, tab }) === dest.tabKey);
-    if (!tab) return;
-    dest = { path: dest.path, tab, expand: dest.expand };
-  }
-  if (dest.tab) {
-    const { testId, role, name } = dest.tab;
+  const { path, tabKey, parents = [] } = reference(dest);
+  if (!tabKey) return sample(page, scope, dest);
+  const chain = [...parents, tabKey];
+  if (chain.length > MAX_SWITCHES || new Set(chain).size !== chain.length) return;
+  const via: Locator[] = [];
+  const inherited = new Set<string>();
+  for (const key of chain) {
+    // Re-resolve from live navigation even on a resumed job. A stale hash
+    // never authorizes a fallback click on a similarly named page control.
+    const until = Date.now() + 3_000;
+    let navigation = await readNavigation(page);
+    let matches = navigation.tabs.filter(t => safeTab(t) && switchKey(path, t) === key);
+    while (!matches.length && Date.now() < until) {
+      await delay(100);
+      navigation = await readNavigation(page);
+      matches = navigation.tabs.filter(t => safeTab(t) && switchKey(path, t) === key);
+    }
+    const tab = matches[0];
+    if (!tab || matches.length !== 1 || inherited.has(controlKey(tab))) return;
+    for (const t of navigation.tabs) inherited.add(controlKey(t));
+    const { testId, role, name } = tab;
     const item = testId ? page.getByTestId(testId) :
       page.getByRole(role as Parameters<Page["getByRole"]>[0], { name, exact: true });
     if (await item.count() !== 1 || !await item.isVisible()) return;
     await assertReadOnlyClick(item, scope.target === "custom" ? scope.url : new URL(scope.url.origin));
+    if (key !== tabKey) {
+      await item.click({ timeout: 3_000 });
+      via.push(tab);
+      continue;
+    }
+    dest = { path, expand: dest.expand, via, tab };
     const [before, previousList] = await Promise.all([
       snapshotPageContext(page, undefined, { includeRepeatedText: false, skipRecordControls: true }), observeRecordList(page),
     ]);
@@ -246,7 +293,7 @@ async function visit(page: Page, scope: Scope, dest: Destination, expanded: Map<
     let last: string | undefined;
     for (;;) {
       const address = page.url();
-      const view = await sample(page, scope, dest);
+      const view = await sample(page, scope, dest, [...inherited]);
       if (!view) {
         if (address === page.url() || Date.now() >= deadline) return;
         await delay(120);
@@ -261,17 +308,18 @@ async function visit(page: Page, scope: Scope, dest: Destination, expanded: Map<
       const signature = view.surface.route + view.shape.fingerprint;
       if (ready && last === signature) return view;
       if (Date.now() >= deadline) {
-        if (view.surface.route === dest.path && !view.surface.elements.length && !view.surface.recordList) return null;
+        if (view.surface.route === dest.path && !view.surface.elements.length && !view.surface.recordList &&
+            !view.links.some(link => link.tab)) return null;
         return view;
       }
       last = ready ? signature : undefined;
       await delay(ready ? 320 : 160);
     }
   }
-  return sample(page, scope, dest);
 }
 
 export function createDiscovery(scope: Scope, memory: Memory, job: AutopilotJob, acquire: () => Promise<Browser>) {
+  const failures: DiscoveryFailure[] = [];
   const seen = new Map<string, Observation>();
   const observing = new Set<string>();
   if (scope.mode === "refresh") memory.overflow = false;
@@ -312,14 +360,14 @@ export function createDiscovery(scope: Scope, memory: Memory, job: AutopilotJob,
         // Passive observation cannot click. Leave a collapsed home screen to the
         // guarded explorer or a learned case which actually expands its menu.
         if (!dest.expand && dest.path === scope.url.pathname && await collapsedNavigation(page)) return;
-        let observed = await sample(page, scope, dest);
         const previous = memory.pages[key];
+        let observed = await sample(page, scope, dest, previous?.inherited);
         // A fast assertion can pass while secondary controls are still mounting.
         // Only re-sample on a suspected change; do not navigate or re-click.
         if (dest.tab && previous && observed?.shape.fingerprint !== previous.fingerprint) {
           for (const ms of [200, 400, 650]) {
             await delay(ms);
-            observed = await sample(page, scope, dest);
+            observed = await sample(page, scope, dest, previous.inherited);
             if (observed?.shape.fingerprint === previous.fingerprint) break;
           }
         }
@@ -379,9 +427,18 @@ export function createDiscovery(scope: Scope, memory: Memory, job: AutopilotJob,
             remember(observed);
             observed.links.forEach(next => enqueue(next));
           } else throw new Error();
-        } catch {
+        } catch (error) {
           retry.set(key, dest);
-          job.issues.push({ type: "discovery", route: dest.path, reason: "无法确认页面内容，请检查登录、加载状态或导航入口" });
+          // Browser errors may include credentials, page text and full URLs.
+          // Only emit a fixed category, never persist or forward the original error.
+          const connection = error instanceof Error && /net::ERR_(?:EMPTY_RESPONSE|CONNECTION_|NAME_|ADDRESS_|NETWORK_|SSL_|CERT_|TUNNEL_|PROXY_|TIMED_OUT)/.test(error.message);
+          const login = !page && (scope.target === "real" || scope.target === "pilot");
+          const category = connection ? "CONNECTION" : login ? "LOGIN" : "NAVIGATION";
+          const reason = connection ? "无法连接目标站点，请检查网络或 TLS 配置" :
+            login ? "未能完成登录，请核对账号与登录配置" : "无法确认页面内容，请检查加载状态或导航入口";
+          const issue = { type: "discovery" as const, route: dest.path, reason };
+          job.issues.push(issue);
+          failures.push({ issue, category });
           if (!page) break;
         }
       }
@@ -422,5 +479,5 @@ export function createDiscovery(scope: Scope, memory: Memory, job: AutopilotJob,
       }
     }
   }
-  return { observe, explore, reportGaps };
+  return { observe, explore, reportGaps, failures };
 }

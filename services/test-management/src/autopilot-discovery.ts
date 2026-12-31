@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import type { Browser, Page } from "playwright";
 import { observeRecordList, snapshotPageContext } from "@testpilot/context-web";
 import { readNavigation, type AutopilotJob, type SurfaceSnapshot } from "@testpilot/detect";
@@ -10,7 +11,7 @@ import { digest, hasSensitiveValue, inScope, safePath, type Scope } from "./auto
 import type { LearnedPage, Memory, PageRef } from "./autopilot-memory.js";
 import type { StoredTest } from "./store.js";
 
-type Destination = PageRef & { tab?: Locator };
+type Destination = PageRef & { tab?: Locator; expand?: Locator };
 export type Observation = {
   destination: Destination;
   surface: SurfaceSnapshot;
@@ -58,9 +59,9 @@ export function controlKey(target: Locator): string {
 export function controlTargets(surface: SurfaceSnapshot): Locator[] {
   const candidates = new Map<string, Locator | null>();
   for (const el of surface.elements) {
-    if (el.inNav || !["button", "textbox", "searchbox", "combobox", "checkbox", "tab", "heading", "input"].includes(el.role ?? "")) continue;
+    if (el.inNav || !["button", "textbox", "searchbox", "combobox", "checkbox", "tab", "heading", "input", "radiogroup"].includes(el.role ?? "")) continue;
     const target = el.testId && /^[\w.-]{1,64}$/.test(el.testId) && !/\d{4}/.test(el.testId) ? { testId: el.testId } :
-      el.role === "button" && el.name && /^[\p{L} ]{2,30}$/u.test(el.name) ? { role: el.role, name: el.name } : null;
+      (el.role === "button" || el.role === "radiogroup") && el.name && /^[\p{L} ]{2,30}$/u.test(el.name) ? { role: el.role, name: el.name } : null;
     if (!target) continue;
     const key = controlKey(target);
     candidates.set(key, candidates.has(key) ? null : target);
@@ -72,7 +73,7 @@ export function controlTargets(surface: SurfaceSnapshot): Locator[] {
 export function pageShape(surface: SurfaceSnapshot, links: Destination[]): LearnedPage {
   const controls = controlTargets(surface).map(controlKey);
   const parts = surface.elements
-    .filter(el => !el.inNav && !["row", "cell", "listitem", "option", "link"].includes(el.role ?? ""))
+    .filter(el => !el.inNav && !["row", "cell", "listitem", "option", "link", "img", "status", "progressbar", "bar", "presentation"].includes(el.role ?? ""))
     .map(el => JSON.stringify([el.role, el.inputType, el.placeholder, el.role === "heading" ? el.name : undefined]));
   const navigation = [...new Set(links.map(pageKey))].sort();
   const fingerprint = digest([
@@ -84,7 +85,17 @@ export function pageShape(surface: SurfaceSnapshot, links: Destination[]): Learn
 
 async function sample(page: Page, scope: Scope, destination: Destination): Promise<Omit<Observation, "previous"> | undefined> {
   const url = new URL(page.url());
-  if (!allowedDestination(scope, url)) return;
+  // A switch may append internal state to the address. Reproduce the safe click,
+  // never the query. Entered URLs, links and redirects still have to be clean.
+  const route = new URL(url);
+  if (destination.tab && route.search) {
+    for (const [name, value] of route.searchParams) {
+      if (/token|secret|pass(word)?|ticket|session|auth|credential/i.test(name) ||
+          !safeLabel(name) || !safeLabel(value) || isUnsafeNavigation(name) || isUnsafeNavigation(value)) return;
+    }
+    route.search = "";
+  }
+  if (!allowedDestination(scope, route)) return;
   const [snapshot, recordList, navigation] = await Promise.all([
     snapshotPageContext(page, undefined, { includeRepeatedText: false, skipRecordControls: true }),
     observeRecordList(page), readNavigation(page),
@@ -120,8 +131,16 @@ async function sample(page: Page, scope: Scope, destination: Destination): Promi
     ...(recordList && safeLabel(recordList.testId) ? { recordList } : {}),
   };
   const links: Destination[] = [];
-  const frames = page.frames().filter(f => f !== page.mainFrame()).map(f => f.url());
+  // Micro-frontends can mount their UI in a shadow root and keep an invisible
+  // bootstrap iframe. Only follow frames the user actually sees.
+  const frames = await Promise.all(page.mainFrame().childFrames().map(async frame => {
+    const node = await frame.frameElement().catch(() => undefined);
+    if (!node) return;
+    try { if (await node.isVisible()) return frame.url(); }
+    finally { await node.dispose(); }
+  }));
   for (const raw of new Set([...navigation.urls, ...frames])) {
+    if (!raw) continue;
     try {
       const link = new URL(raw);
       if (viewPath(link) !== surface.route && allowedDestination(scope, link)) {
@@ -132,7 +151,7 @@ async function sample(page: Page, scope: Scope, destination: Destination): Promi
   if (!destination.tab) {
     for (const tab of navigation.tabs) {
       if (safeTab(tab)) {
-        links.push({ path: surface.route, tab });
+        links.push({ path: surface.route, tab, expand: destination.expand });
       }
     }
   }
@@ -144,20 +163,22 @@ function observedDestination(test: StoredTest, scope: Scope): Destination | unde
   const [open, ...rest] = test.ir.steps;
   if (open?.action !== "navigate" || open.frame || (open.actor && open.actor !== "primary")) return;
   if (test.ir.actors?.some(a => a.id !== "primary" || a.account === "alt")) return;
-  const tab = test.learnedScope === scope.key && rest[0]?.id === "switch-view" ? rest.shift()?.target : undefined;
+  const learned = test.learnedScope === scope.key;
+  const expand = learned && rest[0]?.id === "expand-navigation" && rest[0]?.action === "click" ? rest.shift()?.target : undefined;
+  const tab = learned && rest[0]?.id === "switch-view" && rest[0]?.action === "click" ? rest.shift()?.target : undefined;
   if (rest.some(s => s.action !== "wait")) return;
   const url = new URL(open.path ?? "/", test.ir.baseUrl ?? scope.url);
   if (!allowedDestination(scope, url)) return;
-  return { path: viewPath(url), tab };
+  return { path: viewPath(url), tab, expand };
 }
 
-async function openExplorer(scope: Scope, browser: Browser) {
+async function openExplorer(scope: Scope, browser: Browser, stats: { blockedRequests: number }) {
   const context = await browser.newContext({ serviceWorkers: "block" });
   try {
     const page = await context.newPage();
     if (scope.target === "real") await loginRealPage(page, scope.url.href);
     if (scope.target === "pilot") await loginPilotPage(page, scope.url.href);
-    await installReadOnlyNetworkGuard(context, page, undefined,
+    await installReadOnlyNetworkGuard(context, page, stats,
       scope.target === "custom" ? scope.url : new URL(scope.url.origin));
     return page;
   } catch (err) {
@@ -171,18 +192,40 @@ async function settle(page: Page) {
   await page.waitForLoadState("networkidle", { timeout: 1_500 }).catch(() => undefined);
 }
 
-async function visit(page: Page, scope: Scope, dest: Destination) {
+const EXPAND = /^(?:展开(?:侧栏|侧边栏|导航栏|菜单)|expand (?:sidebar|navigation|menu))$/i;
+
+async function collapsedNavigation(page: Page) {
+  const button = page.getByRole("button", { name: EXPAND }).and(page.locator('[aria-expanded="false"]'));
+  if (await button.count() !== 1 || !await button.isVisible()) return;
+  const name = (await button.getAttribute("aria-label") || await button.innerText()).trim();
+  if (EXPAND.test(name) && safeLabel(name)) return { button, name };
+}
+
+async function visit(page: Page, scope: Scope, dest: Destination, expanded: Map<string, Locator>) {
   const url = new URL(dest.path, scope.url);
   if (!allowedDestination(scope, url)) return;
   const response = await page.goto(url.href, { waitUntil: "domcontentloaded", timeout: 20_000 });
   if (response ? !response.ok() : !url.hash || page.url() !== url.href) return;
   if (!allowedDestination(scope, new URL(page.url()))) return;
   await settle(page);
+  if (dest.tab || dest.tabKey || dest.path === scope.url.pathname) {
+    const route = viewPath(new URL(page.url()));
+    const toggle = await collapsedNavigation(page);
+    if (toggle) {
+      await assertReadOnlyClick(toggle.button, scope.target === "custom" ? scope.url : new URL(scope.url.origin));
+      await toggle.button.click({ timeout: 3000 });
+      await toggle.button.waitFor({ state: "hidden", timeout: 3000 });
+      await settle(page);
+      if (route !== viewPath(new URL(page.url())) || !allowedDestination(scope, new URL(page.url()))) return;
+      expanded.set(route, { role: "button", name: toggle.name });
+    }
+    dest = { ...dest, expand: dest.expand ?? expanded.get(route) };
+  }
   if (dest.tabKey) {
     const navigation = await readNavigation(page);
     const tab = navigation.tabs.find(tab => safeTab(tab) && pageKey({ path: dest.path, tab }) === dest.tabKey);
     if (!tab) return;
-    dest = { path: dest.path, tab };
+    dest = { path: dest.path, tab, expand: dest.expand };
   }
   if (dest.tab) {
     const { testId, role, name } = dest.tab;
@@ -194,18 +237,30 @@ async function visit(page: Page, scope: Scope, dest: Destination) {
       snapshotPageContext(page, undefined, { includeRepeatedText: false, skipRecordControls: true }), observeRecordList(page),
     ]);
     await item.click({ timeout: 3_000 });
-    await settle(page);
-    const view = await sample(page, scope, dest);
-    if (!view) return;
-    // A tab switch has to expose a distinct anchor. Shared chrome proves nothing.
+    // networkidle from the initial document can already be satisfied when the
+    // new route has only just mounted. Require stable, distinct content instead.
     const old = new Set(before.elements.map(e => JSON.stringify([e.testId, e.role, e.name])));
     const oldIds = new Set(before.elements.map(e => e.testId).filter(Boolean));
-    view.surface.elements = view.surface.elements
-      .filter(e => !old.has(JSON.stringify([e.testId, e.role, e.name])))
-      .map(e => e.testId && oldIds.has(e.testId) ? { ...e, testId: undefined } : e);
-    if (JSON.stringify(view.surface.recordList) === JSON.stringify(previousList)) delete view.surface.recordList;
-    if (!view.surface.elements.length && !view.surface.recordList) return null;
-    return view;
+    const deadline = Date.now() + 4_500;
+    let last: string | undefined;
+    for (;;) {
+      const view = await sample(page, scope, dest);
+      if (!view) return;
+      view.surface.elements = view.surface.elements
+        .filter(e => !old.has(JSON.stringify([e.testId, e.role, e.name])))
+        .map(e => e.testId && oldIds.has(e.testId) ? { ...e, testId: undefined } : e);
+      if (JSON.stringify(view.surface.recordList) === JSON.stringify(previousList)) delete view.surface.recordList;
+      const ready = view.surface.recordList || view.surface.elements.some(e => !e.inNav &&
+        ["heading", "radiogroup", "textbox", "searchbox", "button", "columnheader", "table", "list", "tab", "grid"].includes(e.role ?? ""));
+      const signature = view.surface.route + view.shape.fingerprint;
+      if (ready && last === signature) return view;
+      if (Date.now() >= deadline) {
+        if (view.surface.route === dest.path && !view.surface.elements.length && !view.surface.recordList) return null;
+        return view;
+      }
+      last = ready ? signature : undefined;
+      await delay(ready ? 320 : 160);
+    }
   }
   return sample(page, scope, dest);
 }
@@ -223,6 +278,7 @@ export function createDiscovery(scope: Scope, memory: Memory, job: AutopilotJob,
       return;
     }
     Object.assign(page.shape, reference(page.destination));
+    if (page.surface.route !== page.destination.path) page.shape.route = page.surface.route;
     if (previous && scope.mode !== "refresh") {
       const missing = [...new Set([...previous.controls, ...(previous.missing ?? [])])]
         .filter(id => !page.shape.controls.includes(id));
@@ -247,6 +303,9 @@ export function createDiscovery(scope: Scope, memory: Memory, job: AutopilotJob,
       if (seen.has(key) || observing.has(key)) return;
       observing.add(key);
       try {
+        // Passive observation cannot click. Leave a collapsed home screen to the
+        // guarded explorer or a learned case which actually expands its menu.
+        if (!dest.expand && dest.path === scope.url.pathname && await collapsedNavigation(page)) return;
         const observed = await sample(page, scope, dest);
         if (observed) {
           remember(observed);
@@ -280,6 +339,8 @@ export function createDiscovery(scope: Scope, memory: Memory, job: AutopilotJob,
       for (const page of Object.values(memory.pages)) enqueue(reference(page));
     }
     let page: Page | undefined;
+    const expanded = new Map<string, Locator>();
+    const stats = { blockedRequests: 0 };
     try {
       while (queue.size && job.pages.opened < MAX_VISITS) {
         const [key, dest] = queue.entries().next().value!;
@@ -291,12 +352,14 @@ export function createDiscovery(scope: Scope, memory: Memory, job: AutopilotJob,
         }
         job.pages.opened++;
         try {
-          page ??= await openExplorer(scope, await acquire());
-          const observed = await visit(page, scope, dest);
-          if (observed === null) {
+          page ??= await openExplorer(scope, await acquire(), stats);
+          const blocked = stats.blockedRequests;
+          const observed = await visit(page, scope, dest, expanded);
+          if (observed === null && stats.blockedRequests === blocked) {
             // Remember no-op navigation (e.g. the already selected tab) without raw labels.
             memory.pages[key] = { ...reference(dest), controls: [], fingerprint: "unchanged" };
           } else if (observed) {
+            if (stats.blockedRequests > blocked) observed.shape.blocked = true;
             remember(observed);
             observed.links.forEach(next => enqueue(next));
           } else throw new Error();
@@ -323,7 +386,8 @@ export function createDiscovery(scope: Scope, memory: Memory, job: AutopilotJob,
     });
     for (const page of Object.values(memory.pages)) {
       if (page.unverified) job.issues.push({
-        type: "discovery", route: page.path, reason: "缺少可定位的内容，暂不能证明页面加载成功",
+        type: "discovery", route: page.route ?? page.path, reason: page.blocked ?
+          "只读策略拦截了页面请求，无法确认内容是否加载成功" : "缺少可定位的内容，暂不能证明页面加载成功",
       });
       if (page.missing?.length) job.issues.push({
         type: "discovery", route: page.path,

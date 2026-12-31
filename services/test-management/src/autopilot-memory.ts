@@ -18,6 +18,10 @@ export type LearnedPage = PageRef & {
   navigation?: string[];
   missingNavigation?: string[];
   unverified?: boolean;
+  /** A client action stopped by the guard may leave only a shell or an error banner. */
+  blocked?: boolean;
+  /** After a redirect or a SPA switch, path is the starting point, not the view. */
+  route?: string;
 };
 
 export type Memory = {

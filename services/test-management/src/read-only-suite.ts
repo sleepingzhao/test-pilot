@@ -341,13 +341,18 @@ export function planReadOnlyCases(input: {
     if ((!auto && route === "/") || seen.has(route)) continue;
     const content = auto ? {
       ...surface, elements: surface.elements.filter(e => !e.inNav &&
-        !["row", "listitem", "cell", "link", "option", "div", "span"].includes(e.role ?? "")),
+        !["row", "listitem", "cell", "link", "option", "div", "span", "alert", "status", "progressbar", "bar", "presentation", "img"].includes(e.role ?? "")),
     } : surface;
     // SPA shells frequently reuse the same data-testid on every page title.
     const heading = auto && content.elements.find(e => e.role === "heading" && e.name && e.name.length >= 2 &&
       e.name.length <= 48 && !GENERIC_NAMES.test(e.name) && !/\d{4,}/.test(e.name) &&
       content.elements.filter(other => other.role === "heading" && other.name === e.name).length === 1);
-    const stable = heading ? { role: "heading", name: heading.name } : stableTarget(content, global);
+    const group = auto && content.elements.find(e => e.role === "radiogroup" && e.ariaLabel &&
+      e.ariaLabel.length <= 36 && !GENERIC_NAMES.test(e.ariaLabel) &&
+      content.elements.filter(other => other.role === e.role && other.ariaLabel === e.ariaLabel).length === 1);
+    const stable = heading ? { role: "heading", name: heading.name } :
+      group ? { role: "radiogroup", name: group.ariaLabel } : stableTarget(content, global) ??
+        (auto ? searchTarget(content) : undefined);
     const frameSurface = contentPage
       ? input.profile.frameSurfaces?.find((frame) => frame.route === surface.route)
       : undefined;

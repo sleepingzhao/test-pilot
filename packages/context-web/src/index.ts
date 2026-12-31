@@ -174,7 +174,7 @@ export async function snapshotPageContext(
       const placeholder = el.getAttribute("placeholder") ?? undefined;
       const inNav = Boolean(
         el.closest(
-          'nav, header, aside, [role="navigation"], [role="menu"], [role="tablist"], [role="toolbar"]',
+          'nav, header, aside, [role="navigation"], [role="menu"], [role="tablist"], [role="toolbar"], [role="button"][aria-roledescription="sortable"]',
         ),
       );
       const name =

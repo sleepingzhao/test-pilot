@@ -19,8 +19,9 @@ function sameView(t: StoredTest, observation: Observation, scope: Scope): boolea
 }
 
 function navigation(observation: Observation): TestStep[] {
-  const { path, tab } = observation.destination;
+  const { path, tab, expand } = observation.destination;
   const steps: TestStep[] = [{ id: "open", action: "navigate", path }];
+  if (expand) steps.push({ id: "expand-navigation", action: "click", target: expand });
   if (tab) steps.push({ id: "switch-view", action: "click", target: tab });
   return steps;
 }
@@ -74,7 +75,16 @@ export function planGaps(
       const key = controlKey(target);
       return !previous.controls.includes(key) && !previous.missing?.includes(key) && !checks.has(key);
     });
-    const groups = added?.length ? [added] : [];
+    const groups = added?.length ? [{ targets: added, menu: false }] : [];
+    if (destination.expand && !destination.tab) {
+      const entries = observation.links.flatMap(link => link.tab ? [link.tab] : []);
+      const unique = entries.filter(entry => entries.filter(item => controlKey(item) === controlKey(entry)).length === 1);
+      const menuId = "ro-" + key.slice(0, 16) + "-navigation";
+      const prior = view.find(t => t.id === menuId);
+      if (unique.length >= 2 && (!prior || (scope.mode === "refresh" && prior.approvalStatus === "draft"))) {
+        groups.push({ targets: unique.slice(0, 3), menu: true });
+      }
+    }
     if (scope.mode === "refresh") {
       // A draft from an earlier change is no longer "new". Rebuild its exact checks
       // from live controls before allowing the normal hash and edit gates to run.
@@ -82,11 +92,13 @@ export function planGaps(
         if (draft.approvalStatus !== "draft" || draft.learnedScope !== scope.key || !draft.id.endsWith("-controls")) continue;
         const prior = new Set(draft.ir.assertions.flatMap(a => a.target ? [controlKey(a.target)] : []));
         const present = targets.filter(target => prior.has(controlKey(target)));
-        if (present.length && draft.id === "ro-" + digest([key, present]).slice(0, 16) + "-controls") groups.push(present);
+        if (present.length && draft.id === "ro-" + digest([key, present]).slice(0, 16) + "-controls") {
+          groups.push({ targets: present, menu: false });
+        }
       }
     }
-    for (const group of groups) {
-      const testId = "ro-" + digest([key, group]).slice(0, 16) + "-controls";
+    for (const { targets: group, menu } of groups) {
+      const testId = menu ? "ro-" + key.slice(0, 16) + "-navigation" : "ro-" + digest([key, group]).slice(0, 16) + "-controls";
       const ir: TestIR = {
         id: testId, version: 1, platform: "web",
         ...(scope.target === "custom" ? { baseUrl: scope.url.href } :
@@ -98,11 +110,12 @@ export function planGaps(
         })),
         policy: { readOnlyNetwork: true, screenshots: "never", cleanup: "none" },
       };
-      out.push({ testId, route: surface.route, title: "自主测试·" + surface.route + label + " 新控件",
-        kind: "load", notes: ["只核对新增控件的可见性，未验证点击后的业务行为。"], ir });
+      out.push({ testId, route: surface.route, title: "自主测试·" + surface.route + label + (menu ? " 导航入口" : " 新控件"),
+        kind: "load", notes: [menu ? "展开导航并核对多个可用入口，各模块内容由独立用例验证。" :
+          "只核对新增控件的可见性，未验证点击后的业务行为。"], ir });
     }
 
-    if (!generated.length && !view.length && !added?.length) {
+    if (!generated.length && !view.length && !groups.length) {
       observation.shape.unverified = true;
     }
   }

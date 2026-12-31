@@ -599,6 +599,7 @@ type NavigationElement = {
     x?: number;
     width?: number;
     nav?: boolean;
+    sidebar?: boolean;
 };
 
 /** Read navigation targets without switching views or opening any form. */
@@ -608,7 +609,7 @@ export async function readNavigation(page: Page): Promise<{ urls: string[]; tabs
   const urls = new Set<string>();
   const tabs: TestLocator[] = [];
   for (const item of raw) {
-    if ((!item.nav && item.role !== "tab") || item.submit || item.download ||
+    if ((!item.nav && !item.sidebar && item.role !== "tab") || item.submit || item.download ||
         isLogout(item.href, item.name) || isForbiddenName(item.name) || OPEN_FORM.test(item.name)) continue;
     if (linkKind(base, item.href) === "route" || /^#!?\//.test(item.href)) {
       const url = new URL(item.href, base);
@@ -965,6 +966,23 @@ const DISCOVER_LINKS = `(() => {
     const role = el.getAttribute("role") || (el.tagName.toLowerCase() === "button" ? "button" : undefined);
     const inNav = Boolean(el.closest("nav, [role='navigation'], aside, [role='complementary'], [class*='sidebar'], [class*='sider']"));
     const item = { href: href, name: name, download: el.hasAttribute("download"), x: Math.round(rect.x), width: Math.round(rect.width), nav: inNav };
+    // Some app switchers are sortable columns of icon buttons outside a nav element.
+    // Require a real vertical rail with an adjacent sidebar toggle, not arbitrary cards.
+    if (!inNav && role === "button" && el.getAttribute("aria-roledescription") === "sortable" &&
+        !el.closest("form, table, [role=grid], [role=row]") && rect.width <= 320 && rect.left < 320 && el.parentElement) {
+      const siblings = [...el.parentElement.children].filter(node => {
+        if (node.getAttribute("role") !== "button" || node.getAttribute("aria-roledescription") !== "sortable") return false;
+        const r = node.getBoundingClientRect();
+        return r.height > 0 && Math.abs(r.left - rect.left) < 5 && Math.abs(r.width - rect.width) < 5;
+      });
+      const toggle = [...document.querySelectorAll("button[aria-expanded],[role=button][aria-expanded]")].some(node => {
+        const label = node.getAttribute("aria-label") || node.innerText || "";
+        const r = node.getBoundingClientRect();
+        return /^(?:收起|展开)(?:侧栏|侧边栏|导航栏|菜单)$|^(?:expand|collapse) (?:sidebar|navigation|menu)$/i.test(label.trim()) &&
+          r.width > 0 && r.left < 320;
+      });
+      item.sidebar = toggle && siblings.length >= 3 && new Set(siblings.map(node => Math.round(node.getBoundingClientRect().top))).size >= 3;
+    }
     if (el.form && (el.type === "submit" || el.type === "image")) item.submit = true;
     if (testId) item.testId = testId;
     if (role) item.role = role;

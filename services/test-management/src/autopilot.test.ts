@@ -327,6 +327,84 @@ test("an observed SPA tab is learned once and the click is replayed as IR", asyn
   assert.equal(second.regression.passed, 2);
 });
 
+test("a collapsed sortable sidebar waits for late shadow content and replays the learned path", async t => {
+  const visits: string[] = [];
+  let broken = false;
+  const f = await fixture(t, (req, res) => {
+    visits.push(req.url!);
+    res.setHeader("content-type", "text/html; charset=utf-8");
+    if (req.url === "/boot") return res.end("<h1>Private bootstrap</h1>");
+    res.end(`<button id="toggle" aria-expanded="false" aria-label="展开侧栏" onclick="expand()">≡</button>
+      <div id="rail" hidden style="width:134px">
+        <div role="button" aria-roledescription="sortable" onclick="show('files')">Files</div>
+        <div role="button" aria-roledescription="sortable" onclick="show('notes')">Notes</div>
+        <div role="button" aria-roledescription="sortable" onclick="show('books')">Books</div>
+        <div role="button" aria-roledescription="sortable" onclick="show('delete')">删除</div>
+      </div>
+      <button onclick="show('profile')">Profile</button><div id="view"></div>
+      <script>
+        function expand(){
+          localStorage.setItem("expanded","yes"); rail.hidden=false;
+          toggle.setAttribute("aria-expanded","true"); toggle.setAttribute("aria-label","收起侧栏");
+        }
+        if (localStorage.expanded) expand();
+        function show(section) {
+          fetch("/observed/" + section);
+          history.pushState({}, "", "/area/"+section+"?layout=private-layout");
+          view.innerHTML='<iframe style="display:none" src="/boot"></iframe><div role="status" data-testid="spinner">Loading</div>';
+          if (${broken} && section === "files") return;
+          setTimeout(() => {
+            view.innerHTML="";
+            view.attachShadow({ mode:"open" }).innerHTML = section === "books"
+              ? '<input type="search" placeholder="Search books">'
+              : '<div role="radiogroup" aria-label="'+ section +' display"><button role="radio">List</button></div>';
+          }, 190);
+        }
+      </script>`);
+  });
+  const first = await f.run();
+  assert.equal(first.outcome, "passed", JSON.stringify(first));
+  assert.equal(first.pages.opened, 4);
+  assert.equal(first.regression.passed, 4);
+  const cases = await f.store.listTests();
+  const files = cases.find(c => c.ir.steps[2]?.target?.name === "Files");
+  assert.deepEqual(files?.ir.steps.map(s => s.id), ["open", "expand-navigation", "switch-view"]);
+  assert.deepEqual(files?.ir.assertions.find(a => a.id === "visible")?.target, { role: "radiogroup", name: "files display" });
+  assert.equal(files?.ir.assertions.find(a => a.id === "routed")?.urlIncludes, "/area/files");
+  assert.ok(cases.some(c => c.ir.assertions.some(a => a.target?.placeholder === "Search books")));
+  assert.doesNotMatch(JSON.stringify(cases), /spinner|private-layout|Private bootstrap/);
+  assert.ok(!visits.some(url => /delete|profile/.test(url)));
+  visits.length = 0;
+  await f.restart();
+  const repeat = await f.run();
+  assert.equal(repeat.outcome, "passed", JSON.stringify(repeat));
+  assert.equal(repeat.pages.opened, 0);
+  assert.equal(repeat.trials.length, 0);
+  assert.deepEqual(visits.filter(url => url.startsWith("/observed/")).sort(), ["/observed/books", "/observed/files", "/observed/notes"]);
+  broken = true;
+  const regression = await f.run({ mode: "replay" });
+  assert.equal(regression.outcome, "failed");
+  assert.equal(regression.regression.passed, 3);
+  assert.equal(regression.issues[0]?.testId, files!.id);
+  assert.deepEqual(await f.store.getTest(files!.id), files);
+});
+
+test("autonomous discovery leaves ambiguous toggles and non-navigation lists alone", async t => {
+  const clicks: string[] = [];
+  const f = await fixture(t, (req, res) => {
+    if (req.url?.startsWith("/clicked")) clicks.push(req.url);
+    res.setHeader("content-type", "text/html; charset=utf-8");
+    res.end(`<h1>Orders</h1><button aria-expanded="false" onclick="fetch('/clicked/toggle')">展开菜单</button>
+      <button aria-expanded="false" onclick="fetch('/clicked/another')">展开侧栏</button>
+      <form style="width:120px">${["Left","Right","Center"].map(label =>
+        '<div role="button" aria-roledescription="sortable" onclick="fetch(\'/clicked/card\')">' + label + '</div>').join("")}</form>`);
+  });
+  const job = await f.run();
+  assert.equal(job.regression.passed, 1);
+  assert.equal(job.pages.opened, 1);
+  assert.deepEqual(clicks, []);
+});
+
 test("hash-routed views keep separate approvals and a changed address cannot hide a stale page", async t => {
   let broken = false;
   const f = await fixture(t, (_req, res) => {

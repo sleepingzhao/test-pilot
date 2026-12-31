@@ -61,6 +61,8 @@ export type RunResult = {
   realTarget?: boolean;
   /** Browser requests aborted by the read-only route guard (UI-triggered writes). */
   readOnlyBlockedRequests?: number;
+  /** Outbound WebSocket connections rejected before the server handshake for autonomous UI checks. */
+  readOnlyClosedSockets?: number;
   /** Visible success/alerts right after the steps; used to derive a real success assertion. */
   finalSignals?: string[];
   cleanup?: CleanupResult;
@@ -567,7 +569,7 @@ function readOnlyBlockedMessage(step: TestStep): string | undefined {
   return undefined;
 }
 
-type ReadOnlyGuardStats = { blockedRequests: number };
+type ReadOnlyGuardStats = { blockedRequests: number; closedSockets?: number };
 
 function navigationRoot(ir: TestIR, baseUrl: string): URL | undefined {
   if (!ir.policy?.readOnlyNetwork) return;
@@ -606,6 +608,16 @@ export async function installReadOnlyNetworkGuard(
     if (stats) stats.blockedRequests += 1;
     void route.abort("blockedbyclient");
   });
+  if (root) {
+    // A fresh autonomous view has no real-time coverage. Decline the connection
+    // before a server handshake instead of opening it and disrupting app startup
+    // on each background subscription. Never forward an attempted client frame.
+    await context.routeWebSocket("**/*", async socket => {
+      if (stats) stats.closedSockets = (stats.closedSockets ?? 0) + 1;
+      socket.onMessage(() => { if (stats) stats.blockedRequests++; });
+      await socket.close({ code: 1000, reason: "TestPilot: UI only" }).catch(() => undefined);
+    });
+  }
   await context.addInitScript(applyReadOnlyWebSocketGuardInPage);
   if (stats) context.on("console", msg => {
     if (msg.text() === "[testpilot] read-only mode: WebSocket send blocked") stats.blockedRequests++;
@@ -1120,6 +1132,7 @@ async function executeAttempt(ir: TestIR, options: RunOptions, resources: Attemp
     ...(options.readOnlyNetwork ? { readOnly: true } : {}),
     ...(options.realTarget ? { realTarget: true } : {}),
     ...(readOnlyBlockedRequests > 0 ? { readOnlyBlockedRequests } : {}),
+    ...(readOnlyStats?.closedSockets ? { readOnlyClosedSockets: readOnlyStats.closedSockets } : {}),
     finalSignals,
     cleanup,
   };

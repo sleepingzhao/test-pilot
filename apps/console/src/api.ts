@@ -226,6 +226,7 @@ export type StoredRun = {
   realTarget?: boolean;
   /** Browser requests aborted by the read-only guard. */
   readOnlyBlockedRequests?: number;
+  readOnlyClosedSockets?: number;
   steps: Array<{
     stepId: string;
     status: string;

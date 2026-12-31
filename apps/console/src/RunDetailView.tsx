@@ -161,8 +161,11 @@ export function RunDetailView({ runId, onBack, onOpenBatch }: Props) {
           {run.readOnlyBlockedRequests ? (
             <>
               {" · "}
-              <span className="badge warn">已阻止 {run.readOnlyBlockedRequests} 个写请求</span>
+              <span className="badge warn">已阻止 {run.readOnlyBlockedRequests} 次写入或越界导航</span>
             </>
+          ) : null}
+          {run.readOnlyClosedSockets ? (
+            <> · <span className="badge subtle">已隔离 {run.readOnlyClosedSockets} 个 WebSocket 连接，本条未验证实时通信</span></>
           ) : null}
         </p>
         <p className="run-detail-meta">

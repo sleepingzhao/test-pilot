@@ -31,11 +31,12 @@ type ServerMetrics = {
   postCount: number;
   deleteCount: number;
   loginPostCount: number;
+  wsConnections: number;
   wsClientMessages: string[];
 };
 
 function createReadOnlyFixture(): { server: Server; metrics: ServerMetrics } {
-  const metrics: ServerMetrics = { getCount: 0, postCount: 0, deleteCount: 0, loginPostCount: 0, wsClientMessages: [] };
+  const metrics: ServerMetrics = { getCount: 0, postCount: 0, deleteCount: 0, loginPostCount: 0, wsConnections: 0, wsClientMessages: [] };
   const server = createServer((req, res) => {
     void (async () => {
       const url = req.url ?? "/";
@@ -82,6 +83,7 @@ function createReadOnlyFixture(): { server: Server; metrics: ServerMetrics } {
           <h1>read-only-fixture</h1>
           <button id="post-btn" data-testid="post-btn">写请求</button>
           <button id="ws-send" data-testid="ws-send">WS 发送</button>
+          <button id="ws-view" data-testid="ws-view">Activity</button>
           <input id="file" type="file" data-testid="file-input" />
           <script>
             document.getElementById("post-btn").addEventListener("click", () => {
@@ -89,6 +91,9 @@ function createReadOnlyFixture(): { server: Server; metrics: ServerMetrics } {
             });
             const ws = new WebSocket("ws://" + location.host + "/ws");
             document.getElementById("ws-send").addEventListener("click", () => {
+              ws.send("hello-readonly");
+            });
+            document.getElementById("ws-view").addEventListener("click", () => {
               ws.send("hello-readonly");
             });
           </script>
@@ -102,6 +107,7 @@ function createReadOnlyFixture(): { server: Server; metrics: ServerMetrics } {
 
   const wss = new WebSocketServer({ noServer: true });
   wss.on("connection", (socket: WebSocket) => {
+    metrics.wsConnections++;
     socket.on("message", (raw: WebSocket.RawData) => {
       metrics.wsClientMessages.push(String(raw));
     });
@@ -395,6 +401,36 @@ test("readOnlyNetwork: teardown request step cannot bypass the guard", async () 
     assert.equal(run.metrics.failureKind, "ENVIRONMENT");
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("autonomous UI isolates WebSockets before connection and does not claim real-time coverage", async () => {
+  const { server, metrics } = createReadOnlyFixture();
+  const baseUrl = "http://127.0.0.1:" + await listen(server);
+  const artifactsDir = await mkdtemp(join(tmpdir(), "tp-offline-"));
+  const options = { env: { baseUrl }, artifactsDir };
+  try {
+    const ir = baseIr(baseUrl, [{ id: "open", action: "navigate", path: "/" }]);
+    ir.policy = { screenshots: "never", readOnlyNetwork: true };
+    const ui = await runTestIR(ir, options);
+    assert.equal(ui.status, "passed");
+    assert.equal(ui.readOnlyClosedSockets, 1);
+    assert.equal(metrics.wsConnections, 0);
+    // A neutral-looking view switch still cannot send on the socket.
+    ir.steps.push({ id: "send", action: "click", target: { testId: "ws-view" } });
+    const attempted = await runTestIR(ir, options);
+    assert.equal(attempted.status, "failed");
+    assert.ok((attempted.readOnlyBlockedRequests ?? 0) > 0);
+    assert.equal(metrics.wsConnections, 0);
+    assert.deepEqual(metrics.wsClientMessages, []);
+    delete ir.policy.readOnlyNetwork;
+    const connected = await runTestIR(ir, options);
+    assert.equal(connected.status, "passed");
+    assert.equal(connected.readOnlyClosedSockets, undefined);
+    assert.equal(metrics.wsConnections, 1);
+    assert.deepEqual(metrics.wsClientMessages, ["hello-readonly"]);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
   }
 });
 
